@@ -293,3 +293,10 @@ pub fn SplitSet.tensor_bytes(set: SplitSet, parts: Vec<Artifact>, i: u64) -> Opt
     }
     sp.slice(parts[row.part].view())
 }
+
+/// Reads row `i`'s payload out of the file of the part that holds it, given the paths in the same
+/// order as `parts`. RED (this commit): stub; see [[Artifact.read_span]].
+pub fn SplitSet.read_payload(set: SplitSet, parts: Vec<Artifact>, paths: Vec<str>, i: u64) -> ReadOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    return .Ok { bytes: std.bytes.Bytes.with_capacity(0u64) }
+}
+
