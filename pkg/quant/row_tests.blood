@@ -1,0 +1,332 @@
+/// Row-level conformance for the bridge between the artifact layer and the block decoder: a ggml
+/// type tag plus a packed payload in, the row's weights out - or a **named** refusal.
+///
+/// Every tag this package can serve is exercised here (F32, Q8_0, Q4_K), together with the artifact
+/// layer's own layout table, because the two tables are allowed to differ in exactly one direction:
+/// `gguf` may know a shape we cannot yet decode, and that must still come back as a refusal.
+///
+/// The block arithmetic is already pinned (`q4k_oracle_tests.blood`, `q4k_oracle_wide_tests.blood`).
+/// What this file pins is the part where a wrong answer would be silent:
+///   * a type we have no decoder for must be refused **by name**, not answered with an empty vector
+///     (an empty row and a refused row look identical to a caller that only reads the vector);
+///   * a declared element count shorter than the blocks on hand must clamp, never serve weights the
+///     tensor does not have;
+///   * a payload that does not carry whole blocks, or not as many as the row declares, is refused;
+///   * and the bridge has to work on bytes that arrived through a merged split table, which is how
+///     the server actually obtains a tensor.
+namespace quant
+
+priv const FX_ELEMS: u64 = 512u64
+/// Two q4_K blocks: the `w_q4k` row of the tracked gguf fixtures (512 elements, 288 bytes).
+priv const FX_BYTES: u64 = 288u64
+/// Two Q8_0 blocks: the `w_q8` row of the tracked gguf fixtures (64 elements, 68 bytes).
+priv const Q8FX_ELEMS: u64 = 64u64
+priv const Q8FX_BYTES: u64 = 68u64
+/// The `w_f32` row of the tracked gguf fixtures (8 elements, 32 bytes).
+priv const F32FX_ELEMS: u64 = 8u64
+priv const F32FX_BYTES: u64 = 32u64
+
+/// True when the fp16 half at byte offset `at` is a NaN (exponent all ones, non-zero mantissa).
+@inline
+priv fn row_half_nan(block: [u8], at: u64) -> bool {
+    let h: u32 = std.bytes.load_u16_le(block, at).to_u32()
+    (h >> 10u32) & 0x1fu32 == 0x1fu32 && (h & 0x03ffu32) != 0u32
+}
+
+/// True when a row decode was refused for exactly the reason named.
+priv fn refused_with(out: RowOutcome, want: RowRefusal) -> bool {
+    match out {
+        .Refused { why } => why == want,
+        .Ok { weights } => false,
+    }
+}
+
+/// A deterministic packed span of `n` bytes, for the cases whose payload content is irrelevant
+/// (refusals) so those tests need no filesystem.
+priv fn junk_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i: u64 in 0..n {
+        v.push(((i * 17u64 + 3u64) & 0xffu64).to_u8())
+    }
+    return v
+}
+
+test "decode_row returns a q4_K row built from the block decoder's own output, in block order" {
+    provide { std.sys.SystemFs } {
+        let blocks: Vec<u8> = std.sys.Fs.read("pkg/quant/fixtures/q4k/synth_q4k_blocks.bin")?
+        let rows: Vec<u8> = std.sys.Fs.read("pkg/quant/fixtures/q4k/synth_q4k_f32.bin")?
+        assert blocks.len() >= 2u64 * Q4K_BLOCK_BYTES
+        let span: [u8] = blocks[0u64..2u64 * Q4K_BLOCK_BYTES]
+        match decode_row(GGML_TYPE_Q4_K, span, 2u64 * QK_K) {
+            .Ok { weights } => {
+                assert weights.len() == 2u64 * QK_K
+                // The row is the block decoder concatenated - this file adds no arithmetic of its own.
+                let equal: u64 = 0u64
+                for b: u64 in 0..2u64 {
+                    let blk: [u8] = blocks[b * Q4K_BLOCK_BYTES..(b + 1u64) * Q4K_BLOCK_BYTES]
+                    let want: Vec<f32> = dequant_q4_K(blk)
+                    for k: u64 in 0..QK_K {
+                        if weights[b * QK_K + k].to_bits() == want[k].to_bits() { equal += 1u64 }
+                    }
+                }
+                assert equal == 2u64 * QK_K
+                // And where the arithmetic is portable, that row is the reference's bits.
+                if !row_half_nan(span, 0u64) && !row_half_nan(span, 2u64) {
+                    let bits: u64 = 0u64
+                    for k: u64 in 0..QK_K {
+                        if weights[k].to_bits() == std.bytes.load_u32_le(rows, k * 4u64) { bits += 1u64 }
+                    }
+                    assert bits == QK_K
+                }
+            },
+            .Refused { why } => { assert false },
+        }
+    }
+}
+
+test "decode_row clamps a declared element count shorter than the blocks it was handed" {
+    provide { std.sys.SystemFs } {
+        let blocks: Vec<u8> = std.sys.Fs.read("pkg/quant/fixtures/q4k/synth_q4k_blocks.bin")?
+        let span: [u8] = blocks[0u64..2u64 * Q4K_BLOCK_BYTES]
+        let tail: u64 = 300u64
+        match decode_row(GGML_TYPE_Q4_K, span, tail) {
+            .Ok { weights } => {
+                assert weights.len() == tail
+                let first: Vec<f32> = dequant_q4_K(blocks[0u64..Q4K_BLOCK_BYTES])
+                let second: Vec<f32> = dequant_q4_K(blocks[Q4K_BLOCK_BYTES..2u64 * Q4K_BLOCK_BYTES])
+                let equal: u64 = 0u64
+                for k: u64 in 0..QK_K {
+                    if weights[k].to_bits() == first[k].to_bits() { equal += 1u64 }
+                }
+                assert equal == QK_K
+                assert weights[tail - 1u64].to_bits() == second[tail - QK_K - 1u64].to_bits()
+            },
+            .Refused { why } => { assert false },
+        }
+    }
+}
+
+test "decode_row refuses a ggml type it has no decoder for, by name, with no weights" {
+    let packed: Vec<u8> = junk_bytes(FX_BYTES)
+    // Unknown tags, and a tag whose on-disk shape `pkg/gguf` knows but this package cannot decode
+    // (Q4_0): an unchecked bridge would happily slice those bytes and hand back a row of nonsense.
+    // The refusal has to name the cause.
+    assert refused_with(decode_row(2u32, packed, FX_ELEMS), .NoDecoder)
+    assert refused_with(decode_row(42u32, packed, FX_ELEMS), .NoDecoder)
+    assert refused_with(decode_row(0xffff_ffffu32, packed, FX_ELEMS), .NoDecoder)
+    // Precedence, decided rather than left to chance: a type we cannot serve is the louder fact, so
+    // an unsupported type with no declared weights still answers `.NoDecoder`...
+    assert refused_with(decode_row(42u32, packed, 0u64), .NoDecoder)
+    // ... while a type we CAN serve with no declared weights is the other answer.
+    assert refused_with(decode_row(GGML_TYPE_F32, packed, 0u64), .EmptyRow)
+    assert refused_with(decode_row(GGML_TYPE_Q8_0, packed, 0u64), .EmptyRow)
+}
+
+test "the shapes the bridge decodes by agree with the artifact layer's layout table" {
+    // Two tables exist on purpose: `pkg/gguf` describes what a GGUF file may hold, `pkg/quant` decides
+    // what it can serve, and the package keeps no dependency on the other. This test is where the two
+    // are pinned against each other, from the test side.
+    let .Some(l0) = gguf.block_layout(GGML_TYPE_F32) else { assert false }
+    assert l0.elements == 1u64 && l0.bytes == 4u64
+    let .Some(l8) = gguf.block_layout(GGML_TYPE_Q8_0) else { assert false }
+    assert l8.elements == Q8_0_BLOCK_ELEMS && l8.bytes == Q8_0_BLOCK_BYTES
+    let .Some(l12) = gguf.block_layout(GGML_TYPE_Q4_K) else { assert false }
+    assert l12.elements == QK_K && l12.bytes == Q4K_BLOCK_BYTES
+    // The one permitted direction of disagreement: a known shape with no decoder stays a refusal.
+    let l2 = gguf.block_layout(2u32)
+    match l2 {
+        .Some(s) => { assert s.elements == 32u64 && s.bytes == 18u64 },
+        .None => { assert false },
+    }
+    assert refused_with(decode_row(2u32, junk_bytes(18u64), 32u64), .NoDecoder)
+}
+
+test "decode_row returns a Q8_0 row that arrived through a merged split table" {
+    provide { std.sys.SystemFs } {
+        let (ps, set) = fx_set()?
+        let info: gguf.TensorInfo = set.row_info(ps, 1u64)
+        assert info.elem_type == GGML_TYPE_Q8_0
+        assert info.byte_len == Q8FX_BYTES
+        let elems: u64 = info.dims[0u64] * info.dims[1u64] * info.dims[2u64] * info.dims[3u64]
+        assert elems == Q8FX_ELEMS
+        let .Some(bytes) = set.tensor_bytes(ps, 1u64) else { assert false }
+        assert bytes.len == Q8FX_BYTES
+        match decode_row(info.elem_type, bytes, elems) {
+            .Ok { weights } => {
+                assert weights.len() == Q8FX_ELEMS
+                // Built from the block decoder, in block order - the bridge adds no arithmetic.
+                let want0: Vec<f32> = dequant_q8_0(bytes[0u64..Q8_0_BLOCK_BYTES])
+                let want1: Vec<f32> = dequant_q8_0(bytes[Q8_0_BLOCK_BYTES..Q8FX_BYTES])
+                let equal: u64 = 0u64
+                for k: u64 in 0..Q8_0_BLOCK_ELEMS {
+                    if weights[k].to_bits() == want0[k].to_bits() { equal += 1u64 }
+                    if weights[Q8_0_BLOCK_ELEMS + k].to_bits() == want1[k].to_bits() { equal += 1u64 }
+                }
+                assert equal == Q8FX_ELEMS
+            },
+            .Refused { why } => { assert false },
+        }
+        // A declared count shorter than the two blocks on hand clamps.
+        match decode_row(GGML_TYPE_Q8_0, bytes, 40u64) {
+            .Ok { weights } => {
+                assert weights.len() == 40u64
+                let want: Vec<f32> = dequant_q8_0(bytes[Q8_0_BLOCK_BYTES..Q8FX_BYTES])
+                assert weights[39u64].to_bits() == want[7u64].to_bits()
+            },
+            .Refused { why } => { assert false },
+        }
+    }
+}
+
+test "decode_row refuses a Q8_0 row that is cut mid-block, even when the count fits" {
+    let packed: Vec<u8> = junk_bytes(Q8FX_BYTES)
+    assert refused_with(decode_row(GGML_TYPE_Q8_0, packed[0u64..Q8FX_BYTES - 1u64], Q8FX_ELEMS), .Truncated)
+    // 35 B with 32 elements: the count guard alone would serve a clean row of 32 and drop 1 byte.
+    assert refused_with(decode_row(GGML_TYPE_Q8_0, packed[0u64..Q8_0_BLOCK_BYTES + 1u64], Q8_0_BLOCK_ELEMS), .Truncated)
+    assert refused_with(decode_row(GGML_TYPE_Q8_0, packed[0u64..0u64], Q8FX_ELEMS), .Truncated)
+    assert refused_with(decode_row(GGML_TYPE_Q8_0, packed[0u64..Q8_0_BLOCK_BYTES], Q8FX_ELEMS), .Truncated)
+}
+
+test "decode_row keeps an F32 row's bit patterns, including -0.0, NaN payloads and denormals" {
+    // No arithmetic in this one, so no oracle is involved: the claim is that the bridge neither
+    // reorders bytes nor smooths bit patterns. The patterns below are the ones a naive float path is
+    // most likely to lose - the negative zero, the NaN with a non-zero payload, both denormals.
+    let bytes: Vec<u8> = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,   //  +0.0
+        0x00u8, 0x00u8, 0x00u8, 0x80u8,   //  -0.0
+        0x01u8, 0x00u8, 0xc0u8, 0x7fu8,   //  NaN, payload 1
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,   //  smallest denormal
+        0xffu8, 0xffu8, 0x7fu8, 0x7fu8,   //  largest normal
+        0x01u8, 0x00u8, 0x00u8, 0x80u8,   // -smallest denormal
+        0x00u8, 0x00u8, 0x80u8, 0x3fu8,   //  1.0
+        0xdbu8, 0x0fu8, 0x49u8, 0x40u8    //  3.14159...
+    ]
+    let want: Vec<u32> = [
+        0x0000_0000u32, 0x8000_0000u32, 0x7fc0_0001u32, 0x0000_0001u32,
+        0x7f7f_ffffu32, 0x8000_0001u32, 0x3f80_0000u32, 0x4049_0fdbu32
+    ]
+    match decode_row(GGML_TYPE_F32, bytes, 8u64) {
+        .Ok { weights } => {
+            assert weights.len() == 8u64
+            let equal: u64 = 0u64
+            for k: u64 in 0..8u64 {
+                if weights[k].to_bits() == want[k] { equal += 1u64 }
+            }
+            assert equal == 8u64
+        },
+        .Refused { why } => { assert false },
+    }
+}
+
+test "decode_row returns the F32 row of a merged split table at its declared length" {
+    provide { std.sys.SystemFs } {
+        let (ps, set) = fx_set()?
+        let info: gguf.TensorInfo = set.row_info(ps, 0u64)
+        assert info.elem_type == GGML_TYPE_F32
+        assert info.byte_len == F32FX_BYTES
+        let elems: u64 = info.dims[0u64] * info.dims[1u64] * info.dims[2u64] * info.dims[3u64]
+        assert elems == F32FX_ELEMS
+        let .Some(bytes) = set.tensor_bytes(ps, 0u64) else { assert false }
+        match decode_row(info.elem_type, bytes, elems) {
+            .Ok { weights } => {
+                assert weights.len() == F32FX_ELEMS
+                // The row is the payload read little-endian, word for word - byte order is the whole
+                // of the claim, and it is checked against the bytes the artifact layer handed over.
+                let equal: u64 = 0u64
+                for k: u64 in 0..F32FX_ELEMS {
+                    if weights[k].to_bits() == std.bytes.load_u32_le(bytes, k * 4u64) { equal += 1u64 }
+                }
+                assert equal == F32FX_ELEMS
+            },
+            .Refused { why } => { assert false },
+        }
+    }
+}
+
+test "decode_row refuses an F32 row whose byte count is not a whole number of elements" {
+    let packed: Vec<u8> = junk_bytes(12u64)
+    // 11 bytes cannot be an f32 row: one element would be assembled from a missing byte.
+    assert refused_with(decode_row(GGML_TYPE_F32, packed[0u64..11u64], 2u64), .Truncated)
+    assert refused_with(decode_row(GGML_TYPE_F32, packed[0u64..0u64], 1u64), .Truncated)
+    // Whole elements, but fewer than the row declares.
+    assert refused_with(decode_row(GGML_TYPE_F32, packed[0u64..8u64], 3u64), .Truncated)
+    // More bytes than elements declared is the clamp case, not a refusal.
+    match decode_row(GGML_TYPE_F32, packed, 2u64) {
+        .Ok { weights } => {
+            assert weights.len() == 2u64
+            assert weights[1u64].to_bits() == std.bytes.load_u32_le(packed, 4u64)
+        },
+        .Refused { why } => { assert false },
+    }
+}
+
+test "a block decoder handed a unit it is not shaped for answers empty, and the bridge refuses instead" {
+    // Both block decoders carry a length guard. A guard no test can reach is a claim no test can
+    // check, so it is pinned here - and the interesting half is the second pair: the bridge never
+    // calls a decoder with a partial unit, it refuses the row by name instead.
+    assert dequant_q8_0(junk_bytes(2u64)).len() == 0u64
+    assert dequant_q4_K(junk_bytes(4u64)).len() == 0u64
+    assert refused_with(decode_row(GGML_TYPE_Q8_0, junk_bytes(2u64), 32u64), .Truncated)
+    assert refused_with(decode_row(GGML_TYPE_F32, junk_bytes(3u64), 1u64), .Truncated)
+}
+
+/// The tracked split pair, planned: the q8_0 and f32 rows above start from a merged table, which is
+/// how the server obtains a tensor.
+priv fn fx_set() -> (Vec<gguf.Artifact>, gguf.SplitSet) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p0 = gguf.load_part_structure("pkg/gguf/fixtures/gguf/tiny_split_p0.gguf")?
+    let p1 = gguf.load_part_structure("pkg/gguf/fixtures/gguf/tiny_split_p1.gguf")?
+    let ps: Vec<gguf.Artifact> = Vec.new()
+    ps.push(move p0)
+    ps.push(move p1)
+    match gguf.plan_artifact_set(ps) {
+        .Ok { set } => (ps, set),
+        .Refused { why } => {
+            assert false
+            (ps, gguf.SplitSet { plan: gguf.SplitPlan { count: 0, declared_tensors: 0, slot_of_no: Vec.new() }, rows: Vec.new(), part_decls: Vec.new() })
+        },
+    }
+}
+
+test "decode_row refuses a row whose bytes do not carry whole blocks, or not as many as declared" {
+    let packed: Vec<u8> = junk_bytes(FX_BYTES)
+    // Cut mid-block: a q4_K block is 144 bytes, so 287 carries no honest second block.
+    assert refused_with(decode_row(GGML_TYPE_Q4_K, packed[0u64..FX_BYTES - 1u64], FX_ELEMS), .Truncated)
+    // No payload at all, while the row declares weights.
+    assert refused_with(decode_row(GGML_TYPE_Q4_K, packed[0u64..0u64], FX_ELEMS), .Truncated)
+    // Whole blocks, but fewer than the declared element count promises.
+    assert refused_with(decode_row(GGML_TYPE_Q4_K, packed[0u64..Q4K_BLOCK_BYTES], FX_ELEMS), .Truncated)
+    // Trailing bytes past the last whole block, with a declared count that *does* fit (256 in 145
+    // bytes). Pinned separately because the count guard alone would answer this one with a clean row
+    // of 256 weights and silently drop 143 bytes: found by mutation 2026-12-31, when deleting the
+    // whole-block test's only distinguishing case left the suite green.
+    assert refused_with(decode_row(GGML_TYPE_Q4_K, packed[0u64..Q4K_BLOCK_BYTES + 1u64], QK_K), .Truncated)
+    // A row that declares no weights is not a row.
+    assert refused_with(decode_row(GGML_TYPE_Q4_K, packed, 0u64), .EmptyRow)
+}
+
+test "a q4_K row that arrived through a merged split table decodes through the bridge" {
+    provide { std.sys.SystemFs } {
+        let (ps, set) = fx_set()?
+        assert set.rows.len() == 3u64
+                // Row 2 is the row that lives only in the second part.
+                let info: gguf.TensorInfo = set.row_info(ps, 2u64)
+                assert info.elem_type == GGML_TYPE_Q4_K
+                assert info.byte_len == FX_BYTES
+                let elems: u64 = info.dims[0u64] * info.dims[1u64] * info.dims[2u64] * info.dims[3u64]
+                assert elems == FX_ELEMS
+                let .Some(bytes) = set.tensor_bytes(ps, 2u64) else { assert false }
+                assert bytes.len == FX_BYTES
+                match decode_row(info.elem_type, bytes, elems) {
+                    .Ok { weights } => {
+                        assert weights.len() == FX_ELEMS
+                        let want: Vec<f32> = dequant_q4_K(bytes[0u64..Q4K_BLOCK_BYTES])
+                        let equal: u64 = 0u64
+                        for k: u64 in 0..QK_K {
+                            if weights[k].to_bits() == want[k].to_bits() { equal += 1u64 }
+                        }
+                        assert equal == QK_K
+                    },
+                    .Refused { why } => { assert false },
+                }
+    }
+}
