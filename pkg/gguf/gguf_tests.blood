@@ -1401,3 +1401,97 @@ test "KvIter, TensorIter, find_tensor, and narrow getters perform zero heap_allo
     assert exercise_iter_and_tensor_zero_alloc(rb, ir, vb, iv)
     assert std.perf.heap_allocs() == before
 }
+
+// Split artifacts. Measured 2026-12-31 on the operator's Qwen4-35B-A3B IQ2_XXS and
+// IQ1_S pairs: `split.no` and `split.count` arrive as UINT16, `split.tensors.count`
+// as INT32, and the per-part tensor counts (911 + 1) sum to split.tensors.count (912).
+// A part is not a whole model, so [[inspect_strict]] must refuse it while [[inspect]]
+// stays permissive and reports what it saw.
+priv fn push_val(mut w: Vec<u8>, ty: ValueType, v: u64) {
+    match ty {
+        .Uint16 => w.push_u16_le(v.to_u16()),
+        .Int32 | .Uint32 => w.push_u32_le(v.to_u32()),
+        .Uint64 | .Int64 => w.push_u64_le(v),
+        .String => push_str(mut w, "two"),
+        _ => w.push_u32_le(v.to_u32()),
+    }
+}
+
+priv fn build_split(part_ty: ValueType, count_ty: ValueType, total_ty: ValueType,
+                    part: u64, parts: u64, total: u64, dup_count: bool) -> Vec<u8> {
+    let nkv: u64 = 5
+    if dup_count { nkv = 6 }
+    let w = Vec.new<u8>()
+    push_header(mut w, 3, 1, nkv)
+    push_kv_head(mut w, "general.architecture", .String)
+    push_str(mut w, "qwen4exp")
+    push_kv_head(mut w, "split.no", part_ty)
+    push_val(mut w, part_ty, part)
+    push_kv_head(mut w, "split.count", count_ty)
+    push_val(mut w, count_ty, parts)
+    if dup_count {
+        push_kv_head(mut w, "split.count", count_ty)
+        push_val(mut w, count_ty, parts)
+    }
+    push_kv_head(mut w, "split.tensors.count", total_ty)
+    push_val(mut w, total_ty, total)
+    push_kv_head(mut w, "general.alignment", .Uint32)
+    w.push_u32_le(32)
+    // Tensor 0: "t.weight", 1D [1], F32 (type 0), offset 0.
+    push_str(mut w, "t.weight")
+    w.push_u32_le(1)
+    w.push_u64_le(1)
+    w.push_u32_le(0)
+    w.push_u64_le(0)
+    for _ in 0..32 { w.push_u16_le(0u16) }
+    w
+}
+
+test "inspect records split metadata and inspect_strict refuses a split part" {
+    let a = build_split(.Uint16, .Uint16, .Int32, 0, 2, 912, false)
+    let ab = a.view_of()
+    let i = inspect(ab, ab.len())
+    assert i.is_ok()
+    assert i.split_count == 2
+    assert i.split_no == 0
+    assert i.split_tensors == 912
+    assert Info.is_split(i)
+    let s = inspect_strict(ab, ab.len())
+    assert s.status == .SplitArtifact
+    assert s.split_count == 2
+    // The sibling part of the same pair is refused the same way.
+    let b = build_split(.Uint16, .Uint16, .Int32, 1, 2, 912, false)
+    let bb = b.view_of()
+    assert inspect_strict(bb, bb.len()).status == .SplitArtifact
+    assert inspect(bb, bb.len()).split_no == 1
+}
+
+test "inspect rejects mistyped, duplicated and out-of-range split metadata" {
+    // split.count is not a string.
+    let s = build_split(.Uint16, .String, .Int32, 0, 2, 912, false)
+    assert inspect(s.view_of(), s.len()).status == .BadType
+    // split.count may appear once.
+    let d = build_split(.Uint16, .Uint16, .Int32, 0, 2, 912, true)
+    assert inspect(d.view_of(), d.len()).status == .BadType
+    // split.no must be below split.count.
+    let o = build_split(.Uint16, .Uint16, .Int32, 2, 2, 912, false)
+    assert inspect(o.view_of(), o.len()).status == .BadType
+    // split.count is bounded.
+    let m = build_split(.Uint16, .Uint16, .Int32, 0, MAX_SPLIT_COUNT + 1, 912, false)
+    assert inspect(m.view_of(), m.len()).status == .BadType
+    // A single-part artifact declaring split.count == 1 is not a split.
+    let one = build_split(.Uint16, .Uint16, .Int32, 0, 1, 1, false)
+    let oi = inspect(one.view_of(), one.len())
+    assert oi.is_ok()
+    assert Info.is_split(oi) == false
+}
+
+test "a single-file artifact is not reported as split" {
+    let v = build_valid_v3()
+    let vb = v.view_of()
+    let i = inspect(vb, vb.len() + 65_536)
+    assert i.is_ok()
+    assert i.split_count == 0
+    assert Info.is_split(i) == false
+    assert inspect_strict(vb, vb.len() + 65_536).status == .Ok
+}

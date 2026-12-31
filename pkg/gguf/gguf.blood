@@ -38,6 +38,11 @@ pub const MAX_DIMS: u32 = 4
 /// Highest supported `ggml_type` numeric tag.
 pub const MAX_GGML_TYPE: u32 = 43
 
+/// Highest accepted `split.count`. Measured 2026-12-31: the operator's Qwen4-35B-A3B
+/// IQ2_XXS and IQ1_S artifacts are 2-part splits (`split.count == 2`); anything past
+/// this ceiling is a limit bomb, not a model.
+pub const MAX_SPLIT_COUNT: u64 = 64
+
 priv const HEADER_SIZE: u64 = 24
 priv const MAX_ARCH_LEN: u64 = 256
 priv const MAX_NAME_LEN: u64 = 1_024
@@ -64,6 +69,12 @@ pub enum Status {
     TruncatedFile,
     /// Prefix is valid so far, but the header or tensor table continues past `buf.len()`.
     NeedMoreBytes,
+    /// The artifact declares `split.count > 1`: this buffer is one part of a multi-part
+    /// artifact, not a whole model. Only [[inspect_strict]] reports this status; [[inspect]]
+    /// stays `.Ok` and records `split_count`, `split_no` and `split_tensors`. Measured on
+    /// real files: part 1 of an IQ2_XXS pair declares 911 of 912 tensors, so a caller that
+    /// treats that part as complete loads a partial model without ever being told.
+    SplitArtifact,
 }
 
 /// GGUF metadata value type tags (`enum gguf_type`).
@@ -181,11 +192,23 @@ pub struct Info {
     pub data_offset: u64,
     pub arch: Option<Span>,
     pub name: Option<Span>,
+    /// `split.count` as declared by the artifact; `0` when the key is absent (single file).
+    pub split_count: u64,
+    /// `split.no` as declared by the artifact; `0` when the key is absent.
+    pub split_no: u64,
+    /// `split.tensors.count` — tensor count across all parts; `0` when the key is absent.
+    pub split_tensors: u64,
 }
 
 /// True iff `info.status` is `Status.Ok`.
 pub fn Info.is_ok(info: Info) -> bool {
     info.status == .Ok
+}
+
+/// True when the artifact declares more than one part, i.e. this buffer is **not** a whole
+/// model. A runner that loads a split part as if it were complete serves a partial model.
+pub fn Info.is_split(info: Info) -> bool {
+    info.split_count > 1
 }
 
 /// Decoded descriptor for a single GGUF tensor (`name` indexes directly into the source buffer).
@@ -253,6 +276,9 @@ priv fn empty_info(status: Status) -> Info {
         data_offset: 0,
         arch: .None,
         name: .None,
+        split_count: 0,
+        split_no: 0,
+        split_tensors: 0,
     }
 }
 
@@ -502,6 +528,17 @@ pub fn block_layout(ggml_type: u32) -> Option<BlockLayout> {
     }
 }
 
+/// Reads a scalar split value as `u64`, accepting only the wire tags the split keys use.
+/// Measured on the operator's artifacts: `split.no` and `split.count` are `UINT16`,
+/// `split.tensors.count` is `INT32`. `UINT32` is accepted too because other writers emit it.
+priv fn read_split_scalar(mut r: std.bytes.Reader, vty: ValueType) -> Option<u64> {
+    match vty {
+        .Uint16 => match r.u16_le() { .Some(v) => .Some(v.to_u64()), .None => .None },
+        .Uint32 | .Int32 => match r.u32_le() { .Some(v) => .Some(v.to_u64()), .None => .None },
+        _ => .None,
+    }
+}
+
 priv fn inspect_kv_value(buf: [u8], key_span: Span, vty: ValueType, mut r: std.bytes.Reader, mut info: Info, mut seen: u32, strict: bool) -> Status {
     if span_eq_bytes(buf, key_span, "general.architecture") {
         if (seen & 1u32) != 0 || vty != .String { return .BadType }
@@ -535,6 +572,30 @@ priv fn inspect_kv_value(buf: [u8], key_span: Span, vty: ValueType, mut r: std.b
         seen = seen | 8u32
         let .Some(ft) = r.u32_le() else { return .NeedMoreBytes }
         info.file_type = .Some(ft)
+        .Ok
+    } else if span_eq_bytes(buf, key_span, "split.count") {
+        if (seen & 16u32) != 0 || (vty != .Uint16 && vty != .Uint32) { return .BadType }
+        let .Some(v) = read_split_scalar(mut r, vty) else { return .NeedMoreBytes }
+        if v < 1 || v > MAX_SPLIT_COUNT { return .BadType }
+        // Order-independent: reject a part index that cannot exist once both keys are known.
+        if (seen & 32u32) != 0 && info.split_no >= v { return .BadType }
+        seen = seen | 16u32
+        info.split_count = v
+        .Ok
+    } else if span_eq_bytes(buf, key_span, "split.no") {
+        if (seen & 32u32) != 0 || (vty != .Uint16 && vty != .Uint32) { return .BadType }
+        let .Some(v) = read_split_scalar(mut r, vty) else { return .NeedMoreBytes }
+        if (seen & 16u32) != 0 && v >= info.split_count { return .BadType }
+        seen = seen | 32u32
+        info.split_no = v
+        .Ok
+    } else if span_eq_bytes(buf, key_span, "split.tensors.count") {
+        if (seen & 64u32) != 0 || (vty != .Int32 && vty != .Uint32) { return .BadType }
+        let .Some(v) = read_split_scalar(mut r, vty) else { return .NeedMoreBytes }
+        // A negative INT32 arrives as a huge unsigned value; reject it and absurd counts.
+        if v > MAX_TENSORS { return .BadType }
+        seen = seen | 64u32
+        info.split_tensors = v
         .Ok
     } else {
         skip_value_with_limit(mut r, vty, 0, strict)
@@ -851,6 +912,9 @@ pub fn inspect_strict(buf: [u8], file_size: u64) -> Info {
         return info
     }
     finalize_data_section(r.pos(), file_size, expected_offset, mut info)
+    if info.status == .Ok && info.split_count > 1 {
+        info.status = .SplitArtifact
+    }
     info
 }
 
