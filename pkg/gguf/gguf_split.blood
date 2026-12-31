@@ -1,0 +1,138 @@
+/// Split artifacts: several files that together declare one model.
+///
+/// `load_artifact` refuses every part it is handed (`.SplitArtifact`), because part 1 of a real pair
+/// declares 911 of 912 tensors — a runner that loads that part as a whole model serves a partial model
+/// without ever being told. Refusal is the safe half of this feature. This file is the other half:
+/// validate the declared part set, then present the parts as one tensor table whose rows remember which
+/// file their bytes live in.
+///
+/// The rules are what real artifacts declare, measured 2026-12-31 on the operator's 2-part IQ2_XXS
+/// artifact: `split.count == 2`, `split.no` 0 and 1, `split.tensors.count == 912`, and per-part tensor
+/// counts (911 + 1) that sum to that total. Part sets are never inferred from file names: a caller that
+/// hands over the wrong two files gets a refusal, not a merged guess.
+namespace gguf
+
+/// What one part declares about the set it belongs to, as read from its own header and table.
+@derive(Copy, Eq, Show)
+pub struct PartDecl {
+    /// `split.count` as declared by this part.
+    pub count: u64,
+    /// `split.no` as declared by this part.
+    pub no: u64,
+    /// `split.tensors.count` — tensors across the whole set, as declared by this part.
+    pub declared_tensors: u64,
+    /// Tensor rows this part actually carries.
+    pub tensor_rows: u64,
+}
+
+/// Why a part set was refused. Each variant is a different question, so an operator gets told what to
+/// fix instead of one shared "invalid" for five causes.
+@derive(Eq, Show)
+pub enum SplitError {
+    /// No part declares `split.count > 1`: this is a single-file artifact — use `load_artifact`.
+    NotSplit,
+    /// Parts disagree about `split.count`, or a part declares a count outside `1..=MAX_SPLIT_COUNT`.
+    PartCountDisagree,
+    /// Parts disagree about `split.tensors.count`.
+    TotalDisagree,
+    /// Two parts declare the same `split.no`.
+    DuplicatePartNo,
+    /// Some `split.no` in `0..count` is declared by no part.
+    MissingPart,
+    /// A part's declared `split.tensors.count` is not reachable with the rows it carries, or a part
+    /// declares a structure whose row count the caller did not read.
+    RowCountMismatch,
+    /// The rows across all parts do not sum to `split.tensors.count`.
+    TensorCountMismatch,
+    /// The same tensor name appears in more than one part.
+    DuplicateTensorName,
+    /// A part's structure was refused, so its declaration cannot be trusted.
+    StructureRefused,
+}
+
+/// A validated part set: the declared totals, and which input slot carries each `split.no`.
+pub struct SplitPlan {
+    pub count: u64,
+    pub declared_tensors: u64,
+    /// Index into the input list for each `split.no`; length equals `count`.
+    pub slot_of_no: Vec<u64>,
+}
+
+pub enum PlanOutcome {
+    Ok { plan: SplitPlan },
+    Refused { why: SplitError },
+}
+
+/// One row of the merged table: which part holds the bytes, and which row of that part it is.
+@derive(Copy, Eq, Show)
+pub struct SplitRow {
+    pub part: u64,
+    pub slot: u64,
+}
+
+/// The validated set: which part carries each `split.no`, and the merged row list.
+///
+/// The set owns no bytes. The caller keeps the parts it loaded, and every accessor below is handed
+/// them — so nothing is copied, nothing can dangle, and the row list stays an index into artifacts
+/// the caller still controls.
+pub struct SplitSet {
+    pub plan: SplitPlan,
+    pub rows: Vec<SplitRow>,
+    /// The declaration each part was accepted on, in input order (kept for reporting).
+    pub part_decls: Vec<PartDecl>,
+}
+
+pub enum SetOutcome {
+    Ok { set: SplitSet },
+    Refused { why: SplitError },
+}
+
+/// The descriptor behind row `i` of the merged table, read out of the part that carries it.
+pub fn SplitSet.row_info(set: SplitSet, parts: Vec<Artifact>, i: u64) -> TensorInfo {
+    let row: SplitRow = set.rows[i]
+    parts[row.part].tensors[row.slot]
+}
+
+/// Which part row `i` came from — the file the payload bytes must be read out of.
+pub fn SplitSet.part_of(set: SplitSet, i: u64) -> u64 {
+    set.rows[i].part
+}
+
+/// The tensor name behind row `i`, read from the part that carries it. Empty string only when the
+/// name span does not resolve inside its own part's window, which the parser already refuses.
+pub fn SplitSet.row_name(set: SplitSet, parts: Vec<Artifact>, i: u64) -> str {
+    let row: SplitRow = set.rows[i]
+    parts[row.part].tensors[row.slot].name.to_str(parts[row.part].view()) ?? ""
+}
+
+/// Whether every part holds the payload its own table declares. The first refusal wins. This never
+/// answers the split question (that is `plan_parts`'s job), so a short part says `.TruncatedFile`
+/// rather than borrowing `.SplitArtifact` for a second meaning.
+pub fn SplitSet.verify_parts(set: SplitSet, parts: Vec<Artifact>) -> Status {
+    for i: u64 in 0..parts.len() {
+        let st: Status = parts[i].verify_part_payload()
+        if st != .Ok {
+            return st
+        }
+    }
+    .Ok
+}
+
+/// Validates a declared part set: one `split.count` across all parts, `split.no` values covering
+/// `0..count` exactly once, one `split.tensors.count` across all parts, and per-part row counts that
+/// sum to that total.
+///
+/// RED (this commit): the rules above are not implemented — every input is refused. The gate in
+/// `gguf_split_tests.blood` is committed against this refusal so the assertions are seen failing
+/// before the validation exists.
+pub fn plan_parts(decls: [PartDecl]) -> PlanOutcome {
+    return .Refused { why: .NotSplit }
+}
+
+/// Builds a set from loaded artifacts: their declarations are checked by [[plan_parts]], then their
+/// tables are merged into one row list, refusing any set that names the same tensor twice.
+///
+/// RED (this commit): refuses everything; see [[plan_parts]].
+pub fn plan_artifact_set(parts: Vec<Artifact>) -> SetOutcome {
+    return .Refused { why: .NotSplit }
+}

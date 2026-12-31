@@ -45,6 +45,13 @@ pub fn Artifact.is_ok(a: Artifact) -> bool {
     a.info.is_ok()
 }
 
+/// Whether this artifact's tensor table was collected. True for a whole artifact and for a **part**
+/// read through [[load_part_structure]]; false whenever the structure itself was refused, because a
+/// table that did not parse is not evidence about anything.
+pub fn Artifact.table_available(a: Artifact) -> bool {
+    a.info.is_ok() || a.info.status == .SplitArtifact
+}
+
 /// Whether the data section the table declares is present in the file: `.Ok` when the aligned end of
 /// the largest tensor lies inside `file_size`, otherwise `.TruncatedFile`. Reports the structure's own
 /// status unchanged when the structure did not parse.
@@ -52,16 +59,34 @@ pub fn Artifact.verify_payload(a: Artifact) -> Status {
     if !a.info.is_ok() {
         return a.info.status
     }
+    payload_status(a.tensors, a.info.alignment, a.info.data_offset, a.file_size)
+}
+
+/// The same question asked of a **part**: does this file hold the payload its own table declares?
+/// [[Artifact.verify_payload]] refuses to answer for a part because `.SplitArtifact` is a structure
+/// verdict and this is a payload verdict — the two must not be collapsed, or a caller reading a part
+/// gets one status for two different facts. Measured on the tracked fixtures: a part's table can be
+/// complete while its data section is short, and the engine has to be told which of the two it has.
+pub fn Artifact.verify_part_payload(a: Artifact) -> Status {
+    if !a.table_available() {
+        return a.info.status
+    }
+    payload_status(a.tensors, a.info.alignment, a.info.data_offset, a.file_size)
+}
+
+/// Shared payload arithmetic for a whole artifact and for a part: the highest declared tensor end,
+/// padded to the artifact's alignment, must fit inside `file_size` past `data_offset` without wrapping.
+priv fn payload_status(tensors: Vec<TensorInfo>, alignment: u64, data_offset: u64, file_size: u64) -> Status {
     let highest: u64 = 0u64
-    for i: u64 in 0..a.tensors.len() {
-        let t: TensorInfo = a.tensors[i]
+    for i: u64 in 0..tensors.len() {
+        let t: TensorInfo = tensors[i]
         let end: u64 = t.offset + t.byte_len
         if end > highest {
             highest = end
         }
     }
-    let need: u64 = pad_up(highest, a.info.alignment)
-    if need > a.file_size || a.info.data_offset > a.file_size - need {
+    let need: u64 = pad_up(highest, alignment)
+    if need > file_size || data_offset > file_size - need {
         return .TruncatedFile
     }
     .Ok
@@ -77,7 +102,23 @@ pub fn load_structure(path: str) -> Artifact needs { std.sys.Fs } fails { std.sy
     };
     let file_size: u64 = std.sys.Fs.size(fd)?
     let (window, info) = read_window_at(fd, file_size, LOAD_WINDOW_MIN)?
-    let tensors: Vec<TensorInfo> = collect_tensors(window, info)
+    let tensors: Vec<TensorInfo> = collect_tensors(window, info, false)
+    Artifact { info: info, tensors: tensors, file_size: file_size, window: window }
+}
+
+/// Opens `path` and reads a **part** of a split artifact: its structure and its tensor table, even
+/// though `info.status` is `.SplitArtifact`. The table is what [[plan_artifact_set]] needs to check
+/// that the declared set is complete; handing it back here does not mean the part is loadable on its
+/// own, and [[load_artifact]] still refuses it. A part table is never collected by
+/// [[load_structure]] — that asymmetry is the point of the two entry points.
+pub fn load_part_structure(path: str) -> Artifact needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer {
+        let _closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false };
+    };
+    let file_size: u64 = std.sys.Fs.size(fd)?
+    let (window, info) = read_window_at(fd, file_size, LOAD_WINDOW_MIN)?
+    let tensors: Vec<TensorInfo> = collect_tensors(window, info, true)
     Artifact { info: info, tensors: tensors, file_size: file_size, window: window }
 }
 
@@ -117,10 +158,13 @@ priv fn read_window_at(fd: std.os.Fd, file_size: u64, want: u64) -> (std.bytes.B
 }
 
 /// Walks the tensor table into a vector. Nothing is collected unless the structure parsed, so a
-/// caller cannot read a table that was refused.
-priv fn collect_tensors(window: std.bytes.Bytes, info: Info) -> Vec<TensorInfo> {
+/// caller cannot read a table that was refused. `allow_split_table` collects rows for a part of a
+/// split artifact (status `.SplitArtifact`); it stays `false` on every path that intends to load a
+/// model, so a part's table cannot reach a caller that would treat it as complete.
+priv fn collect_tensors(window: std.bytes.Bytes, info: Info, allow_split_table: bool) -> Vec<TensorInfo> {
     let out: Vec<TensorInfo> = Vec.new()
-    if !info.is_ok() {
+    let parsed: bool = info.is_ok() || (allow_split_table && info.status == .SplitArtifact)
+    if !parsed {
         return out
     }
     let view: [u8] = std.bytes.Bytes.view_of(window)

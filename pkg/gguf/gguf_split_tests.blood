@@ -1,0 +1,125 @@
+/// Split-assembly tests: a set of declared parts is validated before any of it is treated as a model.
+///
+/// Committed while RED — `plan_parts` and `plan_artifact_set` refuse everything, so each case below
+/// fails on a real assertion (a refusal it did not expect, or no plan at all) rather than on a compile
+/// error. The point of the red is the shape of the contract: which part sets are accepted, and which
+/// question each refusal answers.
+///
+/// Fixtures are the tracked synthetic pair in `fixtures/gguf/`: `tiny_split_p0.gguf` declares
+/// `split.count 2 / split.no 0 / split.tensors.count 3` and carries `w_f32`, `w_q8`;
+/// `tiny_split_p1.gguf` declares `split.count 2 / split.no 1 / split.tensors.count 3` (and no
+/// `general.architecture`, which is what a real part 1 does) and carries `w_q4k`.
+namespace gguf
+
+priv fn pdecl(count: u64, no: u64, total: u64, rows: u64) -> PartDecl {
+    PartDecl { count: count, no: no, declared_tensors: total, tensor_rows: rows }
+}
+
+priv fn refused(decls: [PartDecl], want: SplitError) -> bool {
+    match plan_parts(decls) {
+        .Refused { why } => why == want,
+        .Ok { plan } => false,
+    }
+}
+
+test "a complete two-part set plans, and reports the declared totals" {
+    let out = plan_parts([pdecl(2u64, 0u64, 3u64, 2u64), pdecl(2u64, 1u64, 3u64, 1u64)])
+    match out {
+        .Ok { plan } => {
+            assert plan.count == 2u64
+            assert plan.declared_tensors == 3u64
+            assert plan.slot_of_no.len() == 2u64
+            assert plan.slot_of_no[0u64] == 0u64
+            assert plan.slot_of_no[1u64] == 1u64
+        },
+        .Refused { why } => {
+            assert false
+        },
+    }
+}
+
+test "part order does not matter: slot_of_no maps by declared split.no, not by input order" {
+    let out = plan_parts([pdecl(2u64, 1u64, 3u64, 1u64), pdecl(2u64, 0u64, 3u64, 2u64)])
+    match out {
+        .Ok { plan } => {
+            assert plan.slot_of_no[0u64] == 1u64
+            assert plan.slot_of_no[1u64] == 0u64
+        },
+        .Refused { why } => {
+            assert false
+        },
+    }
+}
+
+test "two parts claiming the same split.no are refused" {
+    assert refused([pdecl(2u64, 0u64, 3u64, 2u64), pdecl(2u64, 0u64, 3u64, 1u64)], .DuplicatePartNo)
+}
+
+test "a set missing a declared part is refused" {
+    assert refused([pdecl(2u64, 0u64, 3u64, 3u64)], .MissingPart)
+}
+
+test "parts that disagree about split.count are refused" {
+    assert refused([pdecl(2u64, 0u64, 3u64, 2u64), pdecl(3u64, 1u64, 3u64, 1u64)], .PartCountDisagree)
+}
+
+test "parts that disagree about split.tensors.count are refused" {
+    assert refused([pdecl(2u64, 0u64, 3u64, 2u64), pdecl(2u64, 1u64, 4u64, 1u64)], .TotalDisagree)
+}
+
+test "rows that do not sum to split.tensors.count are refused" {
+    // Declares 3 tensors across the set but carries 2 + 2 = 4 rows.
+    assert refused([pdecl(2u64, 0u64, 3u64, 2u64), pdecl(2u64, 1u64, 3u64, 2u64)], .TensorCountMismatch)
+}
+
+test "a set with no split declaration is not a split set" {
+    assert refused([pdecl(0u64, 0u64, 0u64, 3u64), pdecl(0u64, 1u64, 0u64, 1u64)], .NotSplit)
+}
+
+test "the tracked split fixtures plan into one three-row table" {
+    provide { std.sys.SystemFs } {
+        let p0 = load_part_structure("pkg/gguf/fixtures/gguf/tiny_split_p0.gguf")?
+        let p1 = load_part_structure("pkg/gguf/fixtures/gguf/tiny_split_p1.gguf")?
+        // A part still reports itself as a part; the table is handed over for set validation only.
+        assert p0.info.status == .SplitArtifact
+        assert p0.table_available() && p0.tensors.len() == 2u64
+        assert p1.info.status == .SplitArtifact
+        assert p1.table_available() && p1.tensors.len() == 1u64
+
+        let ps: Vec<Artifact> = Vec.new()
+        ps.push(move p0)
+        ps.push(move p1)
+        match plan_artifact_set(ps) {
+            .Ok { set } => {
+                assert set.plan.count == 2u64
+                assert set.plan.declared_tensors == 3u64
+                assert set.rows.len() == 3u64
+                assert set.row_name(ps, 0u64) == "w_f32" && set.part_of(0u64) == 0u64
+                assert set.row_name(ps, 1u64) == "w_q8" && set.part_of(1u64) == 0u64
+                assert set.row_name(ps, 2u64) == "w_q4k" && set.part_of(2u64) == 1u64
+                assert set.row_info(ps, 0u64).byte_len == 32u64
+                assert set.row_info(ps, 1u64).byte_len == 68u64
+                assert set.row_info(ps, 2u64).byte_len == 288u64
+            },
+            .Refused { why } => {
+                assert false
+            },
+        }
+    }
+}
+
+test "one fixture alone is refused as an incomplete set, not silently accepted" {
+    provide { std.sys.SystemFs } {
+        let p0 = load_part_structure("pkg/gguf/fixtures/gguf/tiny_split_p0.gguf")?
+        let ps: Vec<Artifact> = Vec.new()
+        ps.push(move p0)
+        match plan_artifact_set(ps) {
+            .Ok { set } => {
+                assert false
+            },
+            .Refused { why } => {
+                assert why == .MissingPart
+            },
+        }
+    }
+}
