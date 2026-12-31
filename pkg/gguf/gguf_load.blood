@@ -1,0 +1,153 @@
+/// File-level access to a GGUF artifact. The parse half of this package works on byte slices; this
+/// half opens a real file, reads only its leading region, validates that region through
+/// [[inspect_strict]], and returns the tensor table as a vector the caller can index.
+///
+/// The two halves are kept apart on purpose. A real artifact is tens of gigabytes, so "read the file"
+/// and "learn what the file declares" are different operations with different costs:
+///   * [[load_structure]] reads at most [[LOAD_WINDOW_MAX]] bytes, growing only while the parser
+///     reports `NeedMoreBytes`, and does not check whether the payload is present;
+///   * [[Artifact.verify_payload]] answers the separate question of whether the declared data section
+///     actually fits in the file;
+///   * [[load_artifact]] is the entry point for a caller that intends to load the model: structure and
+///     payload, and a non-`.Ok` status leaves no table behind.
+///
+/// Malformed structure is reported in `info.status` (the package's convention), never thrown; only an
+/// I/O failure throws. The filesystem is a requirement (`needs { std.sys.Fs }`), not a capability this
+/// package assumes, so the loader still runs against a simulated filesystem in tests.
+namespace gguf
+
+/// First window read: enough for header, KV and tensor table of a small artifact in one syscall.
+pub const LOAD_WINDOW_MIN: u64 = 64u64 * 1024u64
+
+/// Ceiling on the window. Measured on the operator's real artifacts: a 912-tensor table ends a little
+/// over 100 KB into the file, so an artifact that needs more than this is a limit bomb, not a model.
+pub const LOAD_WINDOW_MAX: u64 = 64u64 * 1024u64 * 1024u64
+
+/// A GGUF artifact as read from a file: validated structure, the tensor table, and the window whose
+/// bytes the name spans index into.
+pub struct Artifact {
+    pub info: Info,
+    /// Non-empty only when `info.status` is `.Ok`. Names are [[Span]]s into the artifact's window.
+    pub tensors: Vec<TensorInfo>,
+    /// The file's real byte count (`fstat`), which is not the window length.
+    pub file_size: u64,
+    priv window: std.bytes.Bytes,
+}
+
+/// The bytes that the spans in `info` and `tensors` index into, for the slice-based helpers
+/// ([[find_kv]], [[find_tensor]], [[Span.to_str]]).
+pub fn Artifact.view(a: Artifact) -> [u8] {
+    std.bytes.Bytes.view_of(a.window)
+}
+
+/// True when the structure parsed cleanly.
+pub fn Artifact.is_ok(a: Artifact) -> bool {
+    a.info.is_ok()
+}
+
+/// Whether the data section the table declares is present in the file: `.Ok` when the aligned end of
+/// the largest tensor lies inside `file_size`, otherwise `.TruncatedFile`. Reports the structure's own
+/// status unchanged when the structure did not parse.
+pub fn Artifact.verify_payload(a: Artifact) -> Status {
+    if !a.info.is_ok() {
+        return a.info.status
+    }
+    let highest: u64 = 0u64
+    for i: u64 in 0..a.tensors.len() {
+        let t: TensorInfo = a.tensors[i]
+        let end: u64 = t.offset + t.byte_len
+        if end > highest {
+            highest = end
+        }
+    }
+    let need: u64 = pad_up(highest, a.info.alignment)
+    if need > a.file_size || a.info.data_offset > a.file_size - need {
+        return .TruncatedFile
+    }
+    .Ok
+}
+
+/// Opens `path` read-only, reads its leading region, and validates that region's structure. Grows the
+/// window while [[inspect_strict]] reports `NeedMoreBytes`, up to [[LOAD_WINDOW_MAX]]; a table that
+/// still does not fit is reported as `NeedMoreBytes` with the header counts it did read.
+pub fn load_structure(path: str) -> Artifact needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer {
+        let _closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false };
+    };
+    let file_size: u64 = std.sys.Fs.size(fd)?
+    let (window, info) = read_window_at(fd, file_size, LOAD_WINDOW_MIN)?
+    let tensors: Vec<TensorInfo> = collect_tensors(window, info)
+    Artifact { info: info, tensors: tensors, file_size: file_size, window: window }
+}
+
+/// Opens `path` and loads it for real: structure first, then the payload check, with a refused load
+/// left holding no tensor table. This is what an engine calls before it maps anything.
+pub fn load_artifact(path: str) -> Artifact needs { std.sys.Fs } fails { std.sys.IoError } {
+    let artifact: Artifact = load_structure(path)?
+    if artifact.info.is_ok() {
+        let payload: Status = artifact.verify_payload()
+        if payload != .Ok {
+            artifact.info.status = payload
+            artifact.tensors = no_tensors()
+        }
+    }
+    artifact
+}
+
+/// Reads the leading region at `want` bytes and parses it, recursing with a doubled window while the
+/// parser wants more (at most ~11 levels, from [[LOAD_WINDOW_MIN]] to [[LOAD_WINDOW_MAX]]). No byte is
+/// re-read beyond the new window prefix, and nothing loops forever.
+///
+/// `file_size = 0` is passed to `inspect_strict` deliberately: this function answers what the artifact
+/// declares, and [[Artifact.verify_payload]] answers whether the bytes are there.
+priv fn read_window_at(fd: std.os.Fd, file_size: u64, want: u64) -> (std.bytes.Bytes, Info) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let take: u64 = if want > file_size { file_size } else { want }
+    // `read_at` appends into spare capacity, so the window starts empty: a pre-filled buffer would
+    // be kept and the parser would read the filler instead of the file.
+    let window: std.bytes.Bytes = std.bytes.Bytes.with_capacity(take)
+    let got: u64 = std.sys.Fs.read_at(fd, 0u64, take, mut window)?
+    window.truncate(got)
+    let info: Info = inspect_strict(std.bytes.Bytes.view_of(window), 0u64)
+    if info.status != .NeedMoreBytes || take >= file_size || take >= LOAD_WINDOW_MAX {
+        return (window, info)
+    }
+    let next: u64 = if want > LOAD_WINDOW_MAX / 2u64 { LOAD_WINDOW_MAX } else { want * 2u64 }
+    read_window_at(fd, file_size, next)?
+}
+
+/// Walks the tensor table into a vector. Nothing is collected unless the structure parsed, so a
+/// caller cannot read a table that was refused.
+priv fn collect_tensors(window: std.bytes.Bytes, info: Info) -> Vec<TensorInfo> {
+    let out: Vec<TensorInfo> = Vec.new()
+    if !info.is_ok() {
+        return out
+    }
+    let view: [u8] = std.bytes.Bytes.view_of(window)
+    let it: TensorIter = TensorIter.new(info)
+    while it.next(view) is .Some(t) {
+        out.push(t)
+    }
+    out
+}
+
+priv fn no_tensors() -> Vec<TensorInfo> {
+    Vec.new()
+}
+
+/// Rounds `len` up to a multiple of `align` (a power of two, already validated by the parser),
+/// saturating instead of wrapping so a hostile table cannot make the payload check pass.
+priv fn pad_up(len: u64, align: u64) -> u64 {
+    if align <= 1u64 {
+        return len
+    }
+    let mask: u64 = align - 1u64
+    if len > 0xffff_ffff_ffff_ffffu64 - mask {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    let rest: u64 = len & mask
+    if rest == 0u64 {
+        return len
+    }
+    len + (align - rest)
+}

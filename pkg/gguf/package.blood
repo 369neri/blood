@@ -1,9 +1,13 @@
 /// `gguf`: pure-Blood, zero-copy, zero-allocation GGUF v2/v3 header, KV metadata, and tensor-table
-/// reader and validator over byte slices. Every read is bounds-checked and integer-overflow-safe so
-/// malformed or truncated inputs return a typed status or `None` instead of trapping. Pure Blood:
-/// `caps: []`, zero `unsafe`, zero FFI.
+/// reader and validator over byte slices, plus a file-level loader (`gguf_load.blood`) that reads a
+/// real artifact's leading region and reports its structure. Every read is bounds-checked and
+/// integer-overflow-safe so malformed or truncated inputs return a typed status or `None` instead of
+/// trapping. Pure Blood: `caps: []`, zero `unsafe`, zero FFI; the loader asks for the filesystem as a
+/// requirement (`needs { std.sys.Fs }`) instead of assuming it, so it stays testable against a
+/// simulated filesystem.
 Package {
     name: "gguf"
     src: "."
     caps: []
+    test_caps: [.Fs]
 }

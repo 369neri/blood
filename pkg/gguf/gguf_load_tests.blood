@@ -1,0 +1,83 @@
+/// File-level access tests for `pkg/gguf`: the loader reads a GGUF artifact from disk and either
+/// hands back a validated structure or reports exactly why it refused. Fixtures are synthetic and
+/// tracked (`fixtures/gguf/`); the pinned rows below are their own `manifest.json`.
+///
+/// The claim under test is the file half, not the parse half: `inspect`/`inspect_strict` were
+/// already pinned by `gguf_tests.blood`. What was unproven was that a real file gets read - the
+/// window grows when the table does not fit, a split part is refused rather than loaded as a whole
+/// model, and a table whose payload is missing is separated from a table that is malformed.
+namespace gguf
+
+priv const FX_DIR: str = "pkg/gguf/fixtures/gguf/"   // paths below are spelled out; `str` concat is `std.text.concat`
+
+priv fn name_of(a: Artifact, t: TensorInfo) -> str {
+    return t.name.to_str(a.view()) ?? ""
+}
+
+test "load_structure reads the whole tensor table of a whole artifact" {
+    provide { std.sys.SystemFs } {
+        let a = load_structure("pkg/gguf/fixtures/gguf/tiny.gguf")?
+        assert a.info.status == .Ok
+        assert a.file_size == 704u64
+        assert a.tensors.len() == 3u64
+        assert a.verify_payload() == .Ok
+
+        let t0 = a.tensors[0u64]
+        assert name_of(a, t0) == "w_f32"
+        assert t0.elem_type == 0u32 && t0.n_dims == 1u32 && t0.dims[0u64] == 8u64
+        assert t0.offset == 0u64 && t0.byte_len == 32u64
+
+        let t1 = a.tensors[1u64]
+        assert name_of(a, t1) == "w_q8"
+        assert t1.elem_type == 8u32 && t1.offset == 32u64 && t1.byte_len == 68u64
+
+        let t2 = a.tensors[2u64]
+        assert name_of(a, t2) == "w_q4k"
+        assert t2.elem_type == 12u32 && t2.offset == 128u64 && t2.byte_len == 288u64
+
+        let found = find_tensor(a.view(), a.info, "w_q4k")
+        assert found is .Some(t) && t.offset == 128u64 && t.byte_len == 288u64
+    }
+}
+
+test "load_artifact accepts a whole artifact and rejects one whose payload is short" {
+    provide { std.sys.SystemFs } {
+        let ok = load_artifact("pkg/gguf/fixtures/gguf/tiny.gguf")?
+        assert ok.info.status == .Ok
+        // The same table over a file that stops 8 bytes into the data section: the structure is
+        // complete and the payload is not, and those two facts must not collapse into one status.
+        let short = load_artifact("pkg/gguf/fixtures/gguf/tiny_short_data.gguf")?
+        assert short.info.status == .TruncatedFile
+        assert short.tensors.len() == 0u64
+        let short_struct = load_structure("pkg/gguf/fixtures/gguf/tiny_short_data.gguf")?
+        assert short_struct.info.status == .Ok
+        assert short_struct.tensors.len() == 3u64
+        assert short_struct.verify_payload() == .TruncatedFile
+    }
+}
+
+test "a split part is refused as a model and its split metadata is still reported" {
+    provide { std.sys.SystemFs } {
+        let p0 = load_artifact("pkg/gguf/fixtures/gguf/tiny_split_p0.gguf")?
+        assert p0.info.status == .SplitArtifact
+        assert p0.info.split_count == 2u64 && p0.info.split_no == 0u64
+        assert p0.info.split_tensors == 3u64
+        assert p0.tensors.len() == 0u64
+
+        // Part 1 declares no architecture; that must not smuggle it past the split rule.
+        let p1 = load_artifact("pkg/gguf/fixtures/gguf/tiny_split_p1.gguf")?
+        assert p1.info.status == .SplitArtifact
+        assert p1.info.split_no == 1u64
+        assert p1.info.arch is .None
+    }
+}
+
+test "a tensor table cut mid-descriptor is reported as incomplete, never guessed" {
+    provide { std.sys.SystemFs } {
+        let a = load_artifact("pkg/gguf/fixtures/gguf/tiny_cut_table.gguf")?
+        assert a.info.status == .NeedMoreBytes
+        assert a.tensors.len() == 0u64
+        // Header facts still survive: this is how a caller learns what the file claimed.
+        assert a.info.tensor_count == 3u64 && a.info.kv_count == 3u64
+    }
+}

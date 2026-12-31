@@ -1,0 +1,158 @@
+{
+  "alignment": 32,
+  "fixtures": [
+    {
+      "file": "tiny.gguf",
+      "bytes": 704,
+      "table_offset": 160,
+      "data_offset": 288,
+      "sha256": "e511fef69a55fa3c9b77d397d124bb4892162817198e73e9ca220b4c62f1036a",
+      "tensors": [
+        {
+          "name": "w_f32",
+          "elem_type": 0,
+          "dims": [
+            8
+          ],
+          "offset": 0,
+          "byte_len": 32
+        },
+        {
+          "name": "w_q8",
+          "elem_type": 8,
+          "dims": [
+            64
+          ],
+          "offset": 32,
+          "byte_len": 68
+        },
+        {
+          "name": "w_q4k",
+          "elem_type": 12,
+          "dims": [
+            512
+          ],
+          "offset": 128,
+          "byte_len": 288
+        }
+      ]
+    },
+    {
+      "file": "tiny_split_p0.gguf",
+      "bytes": 420,
+      "table_offset": 242,
+      "data_offset": 320,
+      "sha256": "9cf1bab2dbc88f989826c83db83407189127a90592618ade0675f462f52531fb",
+      "tensors": [
+        {
+          "name": "w_f32",
+          "elem_type": 0,
+          "dims": [
+            8
+          ],
+          "offset": 0,
+          "byte_len": 32
+        },
+        {
+          "name": "w_q8",
+          "elem_type": 8,
+          "dims": [
+            64
+          ],
+          "offset": 32,
+          "byte_len": 68
+        }
+      ]
+    },
+    {
+      "file": "tiny_split_p1.gguf",
+      "bytes": 544,
+      "table_offset": 194,
+      "data_offset": 256,
+      "sha256": "024f8113c5f01cb373ba5188c0b08975caf5112727cdf227b36b9165cc9692fe",
+      "tensors": [
+        {
+          "name": "w_q4k",
+          "elem_type": 12,
+          "dims": [
+            512
+          ],
+          "offset": 0,
+          "byte_len": 288
+        }
+      ]
+    },
+    {
+      "file": "tiny_cut_table.gguf",
+      "bytes": 170,
+      "table_offset": 160,
+      "data_offset": 288,
+      "sha256": "b0ced447274b8047cd0e9ba3a82b7157fd08f2d8ab87d962df25b4cd40551a5e",
+      "tensors": [
+        {
+          "name": "w_f32",
+          "elem_type": 0,
+          "dims": [
+            8
+          ],
+          "offset": 0,
+          "byte_len": 32
+        },
+        {
+          "name": "w_q8",
+          "elem_type": 8,
+          "dims": [
+            64
+          ],
+          "offset": 32,
+          "byte_len": 68
+        },
+        {
+          "name": "w_q4k",
+          "elem_type": 12,
+          "dims": [
+            512
+          ],
+          "offset": 128,
+          "byte_len": 288
+        }
+      ]
+    },
+    {
+      "file": "tiny_short_data.gguf",
+      "bytes": 296,
+      "table_offset": 160,
+      "data_offset": 288,
+      "sha256": "8e6e917dbee142e5b2a76e1d5db7085e588cde748efe89c88e2287b7a117b1b9",
+      "tensors": [
+        {
+          "name": "w_f32",
+          "elem_type": 0,
+          "dims": [
+            8
+          ],
+          "offset": 0,
+          "byte_len": 32
+        },
+        {
+          "name": "w_q8",
+          "elem_type": 8,
+          "dims": [
+            64
+          ],
+          "offset": 32,
+          "byte_len": 68
+        },
+        {
+          "name": "w_q4k",
+          "elem_type": 12,
+          "dims": [
+            512
+          ],
+          "offset": 128,
+          "byte_len": 288
+        }
+      ]
+    }
+  ]
+}
