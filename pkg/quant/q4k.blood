@@ -1,16 +1,95 @@
 /// Block-format dequant for the artifact layouts we serve. Pure Blood: `caps: []`, zero `unsafe`,
 /// zero FFI. The format constants come from the pinned block layouts already carried by `pkg/gguf`;
 /// the expected outputs come from the pinned oracle in `toolchain.lock.json` (`oracle`).
+///
+/// The conformance standard for this file is bit-for-bit equality with the pinned reference row,
+/// which fixes more than the arithmetic: the fp16 widening has to preserve NaN payloads, and the
+/// multiply order has to be the reference's, because both are observable in the low bits.
 namespace quant
 
 /// Weights per q4_K super-block.
 pub const QK_K: u64 = 256
 /// Packed bytes per q4_K block (asserted against the reference header when the vectors were cut).
 pub const Q4K_BLOCK_BYTES: u64 = 144
+/// Bytes of a q4_K block that hold the header: two fp16 super-block scales plus 12 scale/min bytes.
+priv const Q4K_HEADER_BYTES: u64 = 16
 
-/// STUB - deliberately unimplemented. The conformance test in `q4k_oracle_tests.blood` was written
-/// first and is RED because of this, which is the point: a gate that passes before the math exists
-/// is not a gate. Not a placeholder to ship, and it must not survive the first green.
-pub fn dequant_q4_K(block: Vec<u8>) -> Vec<f32> {
-    return Vec.new<f32>()
+/// Widens an IEEE 754 binary16 pattern to `f32` exactly: sign, subnormals, infinities and NaN
+/// payloads all survive, which is what the pinned reference's `GGML_FP16_TO_FP32` does and what the
+/// gate can see (a NaN input half leaves its payload in the output row).
+///
+/// `pkg/cbor/float16.blood` carries the same conversion for CBOR's float tags. It is not reused here
+/// because a quantization package should not depend on a CBOR encoder; the shared home for fp16
+/// widening is an open structural question, recorded in ENGINE-PLAN.md rather than decided silently.
+@inline
+@overflow(wrap)
+priv fn f16_to_f32(bits: u16) -> f32 {
+    let b: u32 = bits.to_u32()
+    let sign: u32 = (b & 0x8000u32) << 16u32
+    let exp: u32 = (b >> 10u32) & 0x1fu32
+    let frac: u32 = b & 0x03ffu32
+    if exp == 0u32 {
+        if frac == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        // Subnormal half: normalize so the leading 1 becomes the f32 implicit bit.
+        let msb: u32 = 31u32 - frac.leading_zeros()
+        return std.f32.from_bits(sign | ((103u32 + msb) << 23u32) | ((frac << (23u32 - msb)) & 0x007f_ffffu32))
+    }
+    if exp == 31u32 {
+        return std.f32.from_bits(sign | 0x7f80_0000u32 | (frac << 13u32))
+    }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (frac << 13u32))
+}
+
+/// Sub-block multiplier for the `j`-th of the eight 32-weight sub-blocks. The 12 scale/min bytes
+/// hold 6-bit fields laid out asymmetrically: the first four sub-blocks take a whole low six bits
+/// each, the later four splice their top two bits out of neighbouring bytes.
+@inline
+@overflow(wrap)
+priv fn sub_scale(j: u64, block: [u8]) -> u8 {
+    if j < 4u64 {
+        return block[4u64 + j] & 0x3fu8
+    }
+    ((block[8u64 + j].to_u32() & 0x0fu32) | ((block[j].to_u32() >> 6u32) << 4u32)).to_u8()
+}
+
+/// Sub-block offset for the `j`-th sub-block, laid out the same way as `sub_scale`.
+@inline
+@overflow(wrap)
+priv fn sub_min(j: u64, block: [u8]) -> u8 {
+    if j < 4u64 {
+        return block[8u64 + j] & 0x3fu8
+    }
+    ((block[8u64 + j].to_u32() >> 4u32) | ((block[4u64 + j].to_u32() >> 6u32) << 4u32)).to_u8()
+}
+
+/// Dequantizes one packed q4_K block into its 256 weights, in weight order.
+///
+/// A block of any other size yields an empty row: a q4_K block is 144 bytes or there is no block.
+pub fn dequant_q4_K(block: [u8]) -> Vec<f32> {
+    if block.len() != Q4K_BLOCK_BYTES {
+        return Vec.new<f32>()
+    }
+    let d: f32 = f16_to_f32(std.bytes.load_u16_le(block, 0u64))
+    let dmin: f32 = f16_to_f32(std.bytes.load_u16_le(block, 2u64))
+    let out: Vec<f32> = Vec.with_capacity(QK_K)
+    // The block is four groups of 64 weights. Each group reads 32 nibble bytes and emits the low
+    // nibbles of all 32 first, then the high nibbles of the same 32 - weight order is not byte order.
+    for g: u64 in 0..4u64 {
+        let qs: u64 = Q4K_HEADER_BYTES + 32u64 * g
+        let scale0: f32 = d * sub_scale(2u64 * g, block).to_f32()
+        let min0: f32 = dmin * sub_min(2u64 * g, block).to_f32()
+        let scale1: f32 = d * sub_scale(2u64 * g + 1u64, block).to_f32()
+        let min1: f32 = dmin * sub_min(2u64 * g + 1u64, block).to_f32()
+        for l: u64 in 0..32u64 {
+            let lo: u8 = block[qs + l] & 0x0fu8
+            out.push(scale0 * lo.to_f32() - min0)
+        }
+        for l: u64 in 0..32u64 {
+            let hi: u8 = (block[qs + l].to_u32() >> 4u32).to_u8()
+            out.push(scale1 * hi.to_f32() - min1)
+        }
+    }
+    return out
 }
