@@ -1012,7 +1012,7 @@ pub fn find_tensor(buf: [u8], info: Info, name: str) -> Option<TensorInfo> {
 ///
 /// Pass the returned `Span` to [[Span.slice]] to bounds-check against a concrete `[u8]` slice.
 pub fn tensor_data_span(info: Info, t: TensorInfo) -> Option<Span> {
-    if !info.is_ok() || t.offset > std.u64.MAX - info.data_offset {
+    if !span_ready(info, false) || t.offset > std.u64.MAX - info.data_offset {
         return .None
     }
     let start = info.data_offset + t.offset
@@ -1020,4 +1020,27 @@ pub fn tensor_data_span(info: Info, t: TensorInfo) -> Option<Span> {
         return .None
     }
     .Some(Span { offset: start, len: t.byte_len })
+}
+
+/// The same arithmetic for a **part** of a split artifact: the span of a row inside that part's own
+/// file. Only the structure-status half of the guard is relaxed (see [[span_ready]]); what stays
+/// enforced is that the span cannot wrap `u64`. Reading a part's bytes is legitimate; calling the part
+/// a model is not, and that refusal stays in [[load_artifact]] and in `plan_parts`.
+pub fn part_tensor_data_span(info: Info, t: TensorInfo) -> Option<Span> {
+    if !span_ready(info, true) || t.offset > std.u64.MAX - info.data_offset {
+        return .None
+    }
+    let start = info.data_offset + t.offset
+    if t.byte_len > std.u64.MAX - start {
+        return .None
+    }
+    .Some(Span { offset: start, len: t.byte_len })
+}
+
+/// Shared readiness for payload arithmetic. `allow_split` relaxes only the status check, exactly as in
+/// [[iter_ready]]: the two places that used to refuse a part independently (`TensorIter.new`,
+/// `tensor_data_span`) now share one predicate, so a part is either deliberately readable or refused,
+/// never accidentally half-readable.
+priv fn span_ready(info: Info, allow_split: bool) -> bool {
+    info.is_ok() || (allow_split && info.status == .SplitArtifact)
 }
