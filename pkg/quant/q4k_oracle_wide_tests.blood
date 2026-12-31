@@ -1,0 +1,70 @@
+/// Wide conformance for q4_K: every synthetic block the pinned oracle produced, read from the
+/// tracked fixtures under `pkg/quant/fixtures/q4k/`, must agree with the reference's own row.
+///
+/// Two claims, deliberately separated:
+///   * where the arithmetic is portable, agreement is BIT-FOR-BIT (89 of 96 blocks, 22,784 weights);
+///   * where it is not - blocks whose fp16 `d`/`dmin` half is a NaN - agreement is by NaN *category*.
+///     The reference propagates the NaN payload (x86 behaviour); demanding payload equality there
+///     would make portability a test failure instead of a design decision.
+///
+/// The fixture sizes and the NaN-block count are asserted first, so a truncated or altered fixture
+/// fails loudly rather than shrinking the gate. The 64 blocks cut from a real artifact are not in
+/// this tree (see the fixtures README); they are checked lane-side by
+/// `ops/oracle-q4k/compare_vectors.py`.
+namespace quant
+
+priv const WIDE_BLOCKS: u64 = 96u64
+priv const ROW_BYTES: u64 = 1024u64
+/// Blocks whose `d` or `dmin` half is an fp16 NaN, counted when the vectors were stamped.
+priv const NAN_HALF_BLOCKS: u64 = 7u64
+
+/// True when the fp16 half at byte offset `at` is a NaN (exponent all ones, non-zero mantissa).
+@inline
+priv fn half_is_nan(block: [u8], at: u64) -> bool {
+    let h: u32 = std.bytes.load_u16_le(block, at).to_u32()
+    (h >> 10u32) & 0x1fu32 == 0x1fu32 && (h & 0x3fu32) != 0u32
+}
+
+/// True when an f32 word is NaN, ignoring sign and payload.
+@inline
+priv fn word_is_nan(v: f32) -> bool {
+    let b: u32 = v.to_bits()
+    (b >> 23u32) & 0xffu32 == 0xffu32 && (b & 0x007f_ffffu32) != 0u32
+}
+
+test "q4_K: all 96 stamped synthetic blocks match the pinned oracle row" {
+    provide { std.sys.SystemFs } {
+        let blocks: Vec<u8> = std.sys.Fs.read("pkg/quant/fixtures/q4k/synth_q4k_blocks.bin")?
+        let rows: Vec<u8> = std.sys.Fs.read("pkg/quant/fixtures/q4k/synth_q4k_f32.bin")?
+        assert blocks.len() == WIDE_BLOCKS * Q4K_BLOCK_BYTES
+        assert rows.len() == WIDE_BLOCKS * ROW_BYTES
+        let nan_blocks: u64 = 0u64
+        let exact_blocks: u64 = 0u64
+        for i: u64 in 0..WIDE_BLOCKS {
+            let block_at: u64 = i * Q4K_BLOCK_BYTES
+            let blk: [u8] = blocks[block_at..block_at + Q4K_BLOCK_BYTES]
+            let row_at: u64 = i * ROW_BYTES
+            let got: Vec<f32> = dequant_q4_K(blk)
+            assert got.len() == QK_K
+            if half_is_nan(blk, 0u64) || half_is_nan(blk, 2u64) {
+                let nan_words: u64 = 0u64
+                for k: u64 in 0..QK_K {
+                    if word_is_nan(got[k]) { nan_words += 1u64 }
+                }
+                assert nan_words == QK_K
+                nan_blocks += 1u64
+            } else {
+                let equal: u64 = 0u64
+                for k: u64 in 0..QK_K {
+                    if got[k].to_bits() == std.bytes.load_u32_le(rows, row_at + k * 4u64) {
+                        equal += 1u64
+                    }
+                }
+                assert equal == QK_K
+                exact_blocks += 1u64
+            }
+        }
+        assert nan_blocks == NAN_HALF_BLOCKS
+        assert exact_blocks == WIDE_BLOCKS - NAN_HALF_BLOCKS
+    }
+}
