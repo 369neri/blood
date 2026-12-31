@@ -131,3 +131,52 @@ test "one fixture alone is refused as an incomplete set, not silently accepted" 
         }
     }
 }
+
+test "a set resolves each row's payload span inside the part that holds it" {
+    provide { std.sys.SystemFs } {
+        let (ps, set) = fixture_set()?
+        // Offsets and lengths come from fixtures/gguf/manifest.json, not from this code:
+        // p0 data_offset 320 (w_f32 at 0 len 32, w_q8 at 32 len 68), p1 data_offset 256 (w_q4k len 288).
+        let .Some(s0) = set.tensor_span(ps, 0u64) else { assert false }
+        assert s0.offset == 320u64 && s0.len == 32u64
+        let .Some(s1) = set.tensor_span(ps, 1u64) else { assert false }
+        assert s1.offset == 352u64 && s1.len == 68u64
+        let .Some(s2) = set.tensor_span(ps, 2u64) else { assert false }
+        assert s2.offset == 256u64 && s2.len == 288u64
+    }
+}
+
+test "a row from the second part is measured in the second file, not the first" {
+    provide { std.sys.SystemFs } {
+        let (ps, set) = fixture_set()?
+        // 256 is part 1's data_offset. Measuring row 2 against part 0 would give 320 + 128, and part 0
+        // is 420 bytes long, so the wrong answer is either a wrong offset or no bytes at all.
+        let .Some(s2) = set.tensor_span(ps, 2u64) else { assert false }
+        assert set.part_of(2u64) == 1u64 && s2.offset == 256u64
+        assert s2.offset + s2.len == 544u64
+    }
+}
+
+test "bytes handed back through a set carry the length the table declares" {
+    provide { std.sys.SystemFs } {
+        let (ps, set) = fixture_set()?
+        let .Some(b0) = set.tensor_bytes(ps, 0u64) else { assert false }
+        let .Some(b1) = set.tensor_bytes(ps, 1u64) else { assert false }
+        let .Some(b2) = set.tensor_bytes(ps, 2u64) else { assert false }
+        assert b0.len == 32u64 && b1.len == 68u64 && b2.len == 288u64
+        assert !std.bytes.eq(b2[0u64..32u64], b0)
+    }
+}
+
+/// Loads the tracked split pair and plans it; every byte-level case below starts from here.
+priv fn fixture_set() -> (Vec<Artifact>, SplitSet) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p0 = load_part_structure("pkg/gguf/fixtures/gguf/tiny_split_p0.gguf")?
+    let p1 = load_part_structure("pkg/gguf/fixtures/gguf/tiny_split_p1.gguf")?
+    let ps: Vec<Artifact> = Vec.new()
+    ps.push(move p0)
+    ps.push(move p1)
+    match plan_artifact_set(ps) {
+        .Ok { set } => (ps, set),
+        .Refused { why } => (ps, SplitSet { plan: SplitPlan { count: 0, declared_tensors: 0, slot_of_no: Vec.new() }, rows: Vec.new(), part_decls: Vec.new() }),
+    }
+}

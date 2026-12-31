@@ -270,3 +270,21 @@ priv fn row_names_eq(pa: Artifact, ta: TensorInfo, pb: Artifact, tb: TensorInfo)
     let .Some(xb) = tb.name.slice(pb.view()) else { return false }
     std.bytes.eq(xa, xb)
 }
+
+/// The absolute byte span of row `i`'s payload **inside the file of the part that holds it**
+/// (`Info.data_offset + TensorInfo.offset` measured in that part).
+///
+/// RED (this commit): stubbed to `.None`; the gate in `gguf_split_tests.blood` is committed against
+/// the stub so the assertions are seen failing before the accessor exists.
+pub fn SplitSet.tensor_span(set: SplitSet, parts: Vec<Artifact>, i: u64) -> Option<Span> {
+    return .None
+}
+
+/// The payload bytes of row `i`, bounds-checked against the window of the part that holds them.
+/// `.None` means the loaded window does not reach the row (a window is a leading read, capped by
+/// `LOAD_WINDOW_MAX`) - never a short slice.
+///
+/// RED (this commit): stubbed to `.None`; see [[SplitSet.tensor_span]].
+pub fn SplitSet.tensor_bytes(set: SplitSet, parts: Vec<Artifact>, i: u64) -> Option<[u8]> {
+    return .None
+}
