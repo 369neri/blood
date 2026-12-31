@@ -1,0 +1,11 @@
+/// `quant`: dequantization of the quantized block formats KVPIN serves, in pure Blood
+/// (`caps: []`, zero `unsafe`, zero FFI). One entry point per block format: one packed block in,
+/// the block's weights out in weight order. Correctness is pinned against the reference recorded
+/// in `toolchain.lock.json` (`oracle`) by `q4k_oracle_tests.blood`: ggml `dequantize_row_q4_K`,
+/// llama.cpp rev `3cf03257f219afbe7334045ff7c6a06ac68c627d`, MIT (Copyright (c) 2023-2026 The ggml
+/// authors), used as a correctness oracle only - never a build input for a shipped artifact.
+Package {
+    name: "quant"
+    src: "."
+    caps: []
+}

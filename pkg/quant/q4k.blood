@@ -1,0 +1,16 @@
+/// Block-format dequant for the artifact layouts we serve. Pure Blood: `caps: []`, zero `unsafe`,
+/// zero FFI. The format constants come from the pinned block layouts already carried by `pkg/gguf`;
+/// the expected outputs come from the pinned oracle in `toolchain.lock.json` (`oracle`).
+namespace quant
+
+/// Weights per q4_K super-block.
+pub const QK_K: u64 = 256
+/// Packed bytes per q4_K block (asserted against the reference header when the vectors were cut).
+pub const Q4K_BLOCK_BYTES: u64 = 144
+
+/// STUB - deliberately unimplemented. The conformance test in `q4k_oracle_tests.blood` was written
+/// first and is RED because of this, which is the point: a gate that passes before the math exists
+/// is not a gate. Not a placeholder to ship, and it must not survive the first green.
+pub fn dequant_q4_K(block: Vec<u8>) -> Vec<f32> {
+    return Vec.new<f32>()
+}
