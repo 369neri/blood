@@ -1,26 +1,30 @@
 /// The row bridge: artifact bytes in, weights out.
 ///
-/// `dequant_q4_K` answers one packed block; a tensor is a *row* of blocks, and the bytes arrive with
+/// A block decoder answers one packed block; a tensor is a *row* of blocks, and the bytes arrive with
 /// a ggml type tag and a declared element count from the tensor table (possibly a table merged out of
 /// several parts). Between those two sits the place where a wrong answer would be silent, so this file
 /// owns exactly that decision and nothing else:
 ///
 ///   * **which types this package can serve at all.** `pkg/gguf` carries a block *layout* for every
-///     ggml tag, so a byte slice for `Q8_0` or `IQ4_XS` slices and measures cleanly. Layout is not a
+///     ggml tag, so a byte slice for `Q4_0` or `IQ4_XS` slices and measures cleanly. Layout is not a
 ///     decoder: answering those rows with an empty vector would make "no decoder" and "a row of zero
 ///     weights" the same event to the caller. They are refused by name instead.
 ///   * **the tail rule.** A row may declare fewer elements than its whole blocks carry (`ggml` pads a
 ///     tensor whose `ne[0]` is not a block multiple). The decode clamps to the declared count; it
 ///     never serves weights the tensor does not have.
 ///   * **what a short payload means.** Fewer bytes than one block, a cut mid-block, or fewer whole
-///     blocks than the declared count needs: refused, not truncated to something that measures fine.
+///     blocks than the row declares: refused, not truncated to something that measures fine.
 ///
-/// Pure Blood: `caps: []`, zero `unsafe`, zero FFI, and no dependency on `pkg/gguf` — the tag and the
-/// count come in as plain values, so the L1/L2 boundary holds in the shipped code.
+/// Pure Blood: `caps: []`, zero `unsafe`, zero FFI, and no dependency on `pkg/gguf` — the tag, the
+/// count and the bytes come in as plain values, so the L1/L2 boundary holds in the shipped code. The
+/// shapes below are deliberately repeated from `gguf`'s layout table rather than imported, and
+/// `row_tests.blood` pins the two tables against each other from the test side.
 namespace quant
 
-/// The ggml type tag whose packed blocks this package decodes today (`gguf`'s block layout table
-/// agrees: 256 elements, 144 bytes). Every other tag is `.NoDecoder` until a decoder lands for it.
+/// The ggml type tags this package decodes today. Each is the tag `pkg/gguf`'s block layout table
+/// gives the same format, and each has a decoder behind it below.
+pub const GGML_TYPE_F32: u32 = 0u32
+pub const GGML_TYPE_Q8_0: u32 = 8u32
 pub const GGML_TYPE_Q4_K: u32 = 12u32
 
 /// Why a row produced no weights. One variant per question the operator can act on.
@@ -30,7 +34,7 @@ pub enum RowRefusal {
     NoDecoder,
     /// The row declares zero elements: there is no row to read.
     EmptyRow,
-    /// The payload does not carry whole blocks, or not as many as the row declares.
+    /// The payload does not carry whole units, or not as many as the row declares.
     Truncated,
 }
 
@@ -41,36 +45,79 @@ pub enum RowOutcome {
     Refused { why: RowRefusal },
 }
 
+/// The unit a row of a supported type is built from: `elements` weights packed in `bytes` bytes.
+/// For a block format that unit is the block; for `F32` it is one element, which is why the rules
+/// below speak of "units" rather than blocks.
+priv struct RowUnit {
+    pub elements: u64,
+    pub bytes: u64,
+}
+
+/// Which units a tag is built from, and therefore whether this package can serve it at all. The
+/// literals name the tags; the constants above are the same values, and `row_tests.blood` checks
+/// this table against `gguf.block_layout` so the two cannot drift apart unnoticed.
+priv fn row_unit(tag: u32) -> Option<RowUnit> {
+    match tag {
+        0 => .Some(RowUnit { elements: 1u64, bytes: 4u64 }),          // GGML_TYPE_F32
+        8 => .Some(RowUnit { elements: Q8_0_BLOCK_ELEMS, bytes: Q8_0_BLOCK_BYTES }),   // Q8_0
+        12 => .Some(RowUnit { elements: QK_K, bytes: Q4K_BLOCK_BYTES }),               // Q4_K
+        _ => .None,
+    }
+}
+
+/// Decodes one unit of a supported tag. Only reachable for tags [[row_unit]] accepted, so the
+/// fallback arm is a shape the row rules already refuse, not a decision.
+priv fn decode_unit(tag: u32, unit: [u8]) -> Vec<f32> {
+    match tag {
+        0 => f32_unit(unit),                                                              // F32
+        8 => dequant_q8_0(unit),                                                          // Q8_0
+        12 => dequant_q4_K(unit),                                                         // Q4_K
+        _ => Vec.new<f32>(),
+    }
+}
+
+/// One `f32` element read little-endian. There is no arithmetic in this format, so no oracle is
+/// involved in its gate: the claim is that the bridge neither reorders bytes nor smooths bit
+/// patterns - negative zero, NaN payloads and denormals survive exactly as the artifact has them.
+priv fn f32_unit(unit: [u8]) -> Vec<f32> {
+    if unit.len() != 4u64 {
+        return Vec.new<f32>()
+    }
+    let out: Vec<f32> = Vec.with_capacity(1u64)
+    out.push(std.f32.from_bits(std.bytes.load_u32_le(unit, 0u64)))
+    return out
+}
+
 /// Decodes `elements` weights of type `elem_type` out of `packed`, in weight order.
 ///
 /// `elements` is what the tensor table declares (the product of its dimensions), not what the bytes
-/// happen to hold: a row shorter than its block span is clamped, a row longer than the span can only
-/// mean the payload is cut, and both answers are named rather than inferred from the vector's length.
+/// happen to hold: a row shorter than its payload is clamped, a row longer than the payload can only
+/// mean the data is cut, and both answers are named rather than inferred from the vector's length.
 pub fn decode_row(elem_type: u32, packed: [u8], elements: u64) -> RowOutcome {
     // The capability question is asked first: an unsupported tag is the louder fact than an empty
-    // declaration, and a caller that asked for `Q8_0` wants to hear about `Q8_0`.
-    if elem_type != GGML_TYPE_Q4_K {
+    // declaration, and a caller that asked for `Q4_0` wants to hear about `Q4_0`.
+    let .Some(u) = row_unit(elem_type) else {
         return .Refused { why: .NoDecoder }
     }
     if elements == 0u64 {
         return .Refused { why: .EmptyRow }
     }
-    if packed.len() == 0u64 || packed.len() % Q4K_BLOCK_BYTES != 0u64 {
+    if packed.len() == 0u64 || packed.len() % u.bytes != 0u64 {
         return .Refused { why: .Truncated }
     }
-    let blocks: u64 = packed.len() / Q4K_BLOCK_BYTES
-    if elements > blocks * QK_K {
+    let units: u64 = packed.len() / u.bytes
+    if elements > units * u.elements {
         return .Refused { why: .Truncated }
     }
     let out: Vec<f32> = Vec.with_capacity(elements)
-    for b: u64 in 0..blocks {
+    for n: u64 in 0..units {
         if out.len() >= elements {
             break
         }
-        let at: u64 = b * Q4K_BLOCK_BYTES
-        let row: Vec<f32> = dequant_q4_K(packed[at..at + Q4K_BLOCK_BYTES])
-        // Only the last block can be partial, and only when the row clamps inside it.
-        let take: u64 = if out.len() + QK_K <= elements { QK_K } else { elements - out.len() }
+        let at: u64 = n * u.bytes
+        let row: Vec<f32> = decode_unit(elem_type, packed[at..at + u.bytes])
+        // Only the last unit can be partial, and only when the row clamps inside it.
+        let take: u64 = if out.len() + u.elements <= elements { u.elements } else { elements - out.len() }
         for k: u64 in 0..take {
             out.push(row[k])
         }

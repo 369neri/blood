@@ -1,0 +1,43 @@
+/// Block-format dequant for q8_0. Pure Blood: `caps: []`, zero `unsafe`, zero FFI.
+///
+/// The reference's arithmetic is `x[i].qs[j] * GGML_FP16_TO_FP32(x[i].d)`: one fp16 scale per block,
+/// 32 signed quants, no addend (unlike the K-quant family, which carries a min per sub-block). That
+/// is the whole of it, and the whole of the risk is in two places: the fp16 widening (shared with
+/// q4_K through `f16_to_f32`, because a second copy is how NaN and sign behaviour drift), and the
+/// signed quant - `int8_t` in the reference, whose negative values must not come out positive, and
+/// whose zero against a zero scale must keep its sign. Both are pinned bit-for-bit by
+/// `q8_0_oracle_tests.blood` against rows the pinned reference itself produced.
+namespace quant
+
+/// Weights per q8_0 block (`QK8_0` in the pinned header).
+pub const Q8_0_BLOCK_ELEMS: u64 = 32
+/// Packed bytes per q8_0 block: one fp16 scale plus 32 `int8_t` quants, with no padding. The pinned
+/// header carries a `static_assert` for exactly this size, and the harness that stamped the fixtures
+/// printed `sizeof_block_q8_0=34` when it ran.
+pub const Q8_0_BLOCK_BYTES: u64 = 34
+
+/// Bytes of a q8_0 block that hold the scale.
+priv const Q8_0_SCALE_BYTES: u64 = 2
+
+/// Dequantizes one packed q8_0 block into its 32 weights, in weight order.
+///
+/// A block of any other size yields an empty row: a q8_0 block is 34 bytes or there is no block.
+/// Row-level questions (how many blocks, how many weights the tensor declares) belong to
+/// [[decode_row]], which is also where an unsupported ggml type is refused by name.
+pub fn dequant_q8_0(block: [u8]) -> Vec<f32> {
+    if block.len() != Q8_0_BLOCK_BYTES {
+        return Vec.new<f32>()
+    }
+    let d: f32 = f16_to_f32(std.bytes.load_u16_le(block, 0u64))
+    let out: Vec<f32> = Vec.with_capacity(Q8_0_BLOCK_ELEMS)
+    for j: u64 in 0..Q8_0_BLOCK_ELEMS {
+        // The quant is signed. Read as a byte it is 0..255, so the two's-complement step is done
+        // explicitly rather than by a cast whose sign behaviour this file would then be trusting.
+        // Both branches are exact in f32 (all of -128..127 is), which is what makes the comparison
+        // with the reference's integer-to-float conversion a fair one.
+        let b: u32 = block[Q8_0_SCALE_BYTES + j].to_u32()
+        let q: f32 = if b < 128u32 { b.to_f32() } else { b.to_f32() - 256.0f32 }
+        out.push(q * d)
+    }
+    return out
+}
