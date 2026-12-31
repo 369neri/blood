@@ -203,8 +203,29 @@ pub enum ReadOutcome {
     Refused { why: Status },
 }
 
-/// RED (this commit): stub. See [[Artifact.read_span]] for the contract the tests assert.
+/// Reads the bytes at `sp` out of `path` without loading the rest of the file, so a row whose payload
+/// lives past the loaded window is still reachable. The range is checked against this artifact's own
+/// `file_size` **before anything is allocated**: a table that claims a payload beyond the end of the
+/// file is refused as `.TruncatedFile`, never served short, because a short buffer is exactly how a
+/// corrupt table turns into a model. A structure that was refused is not read at all - its verdict is
+/// echoed back, so the caller learns which question failed (structure vs payload).
 pub fn Artifact.read_span(a: Artifact, path: str, sp: Span) -> ReadOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
-    return .Ok { bytes: std.bytes.Bytes.with_capacity(0u64) }
+    if !a.table_available() {
+        return .Refused { why: a.info.status }
+    }
+    if sp.offset > a.file_size || sp.len > a.file_size - sp.offset {
+        return .Refused { why: .TruncatedFile }
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer {
+        let _closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false };
+    };
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp.len)
+    let got: u64 = std.sys.Fs.read_at(fd, sp.offset, sp.len, mut buf)?
+    if got != sp.len {
+        return .Refused { why: .TruncatedFile }
+    }
+    buf.truncate(got)
+    .Ok { bytes: buf }
 }
 

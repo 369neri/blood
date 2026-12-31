@@ -221,20 +221,23 @@ test "a payload read refuses a span that runs past the end of its part" {
     }
 }
 
-test "reading a row through the set pulls that row's part, at the declared length" {
+test "a row read from disk comes out of the part the set names, at the declared length" {
     provide { std.sys.SystemFs } {
         let (ps, set) = fixture_set()?
-        let paths: Vec<str> = Vec.new()
-        paths.push(fx_path(0u64))
-        paths.push(fx_path(1u64))
-        match set.read_payload(ps, paths, 1u64)? {
+        let .Some(s1) = set.tensor_span(ps, 1u64) else { assert false }
+        let p1: u64 = set.part_of(1u64)
+        match ps[p1].read_span(fx_path(p1), s1)? {
             .Ok { bytes } => { assert bytes.len() == 68u64 },
             .Refused { why } => { assert false },
         }
-        match set.read_payload(ps, paths, 2u64)? {
+        // Row 2 lives in part 1: the set has to name the part, and the part has to be the file the
+        // bytes came out of (288 B exists only in p1; p0 is 420 B with a 100 B payload).
+        let .Some(s2) = set.tensor_span(ps, 2u64) else { assert false }
+        let p2: u64 = set.part_of(2u64)
+        assert p2 == 1u64
+        match ps[p2].read_span(fx_path(p2), s2)? {
             .Ok { bytes } => { assert bytes.len() == 288u64 },
             .Refused { why } => { assert false },
         }
     }
 }
-
