@@ -1,0 +1,102 @@
+/// The loader reads a **leading window**, not a whole file: `LOAD_WINDOW_MIN` (64 KiB) first, doubled
+/// only while the tensor table still needs more, capped at `LOAD_WINDOW_MAX` (64 MiB). So a real model
+/// has rows that live past everything in memory, and the arm "the window stopped short of this row"
+/// had never been executed: every other tracked fixture is a few hundred bytes, so the window swallowed
+/// the file whole and `tensor_bytes` could not answer anything but `Some`.
+///
+/// The fixture pair here sits exactly on that boundary at values the code itself declares, instead of
+/// committing a 64 MiB file: part 1 carries `general.alignment = 65536`, which is simultaneously
+/// `MAX_ALIGNMENT` (the largest alignment `gguf.blood` accepts, and a power of two) and
+/// `LOAD_WINDOW_MIN`, so its first row starts at byte 65,536 - one byte past the window any real load
+/// takes. Provenance and hashes: `fixtures/gguf/README.md`.
+namespace gguf
+
+priv const FAR_FILE_BYTES: u64 = 65824u64
+priv const FAR_WINDOW_BYTES: u64 = 65536u64
+priv const FAR_ROW_OFFSET: u64 = 65536u64
+priv const FAR_ROW_LEN: u64 = 288u64
+priv const NEAR_ROW_LEN: u64 = 32u64
+
+test "the window stops short of a row that begins at MAX_ALIGNMENT, and says so" {
+    provide { std.sys.SystemFs } {
+        let (ps, set) = far_set()?
+        assert set.rows.len() == 2u64
+        let near: u64 = set.part_of(0u64)
+        let far: u64 = set.part_of(1u64)
+        assert near == 0u64 && far == 1u64
+        // The far part is a real 64 KiB-plus file whose window is the first read and nothing more.
+        assert ps[far].file_size == FAR_FILE_BYTES
+        assert ps[far].view().len() == FAR_WINDOW_BYTES
+        assert ps[far].info.alignment == MAX_ALIGNMENT
+        // The span is still computed - the table knows where the bytes are - but the bytes are not in
+        // reach, and the accessor answers `.None` rather than a short slice. A short slice here is the
+        // failure this file exists to catch: a 40-byte weight row measures fine and decodes to noise.
+        let .Some(sp) = set.tensor_span(ps, 1u64) else { assert false }
+        assert sp.offset == FAR_ROW_OFFSET && sp.len == FAR_ROW_LEN
+        assert !set.tensor_bytes(ps, 1u64).is_some()
+        // The control: the other part's row, 320 bytes into a 320-byte file, is still served from the
+        // window. Without this arm the pair would only prove that both reads fail.
+        let .Some(nb) = set.tensor_bytes(ps, 0u64) else { assert false }
+        assert nb.len == NEAR_ROW_LEN
+    }
+}
+
+test "a row the window cannot reach is still readable where its bytes are" {
+    provide { std.sys.SystemFs } {
+        let (ps, set) = far_set()?
+        let .Some(sp) = set.tensor_span(ps, 1u64) else { assert false }
+        match ps[set.part_of(1u64)].read_span(far_path(1u64), sp)? {
+            .Ok { bytes } => {
+                assert bytes.len() == FAR_ROW_LEN
+                let v: [u8] = std.bytes.Bytes.view_of(bytes)
+                // Pinned from the generator's deterministic pattern (seed 894, `(seed*31 + block*17 +
+                // i*7) & 0xFF`), so this asserts *which* bytes came back, not merely how many. Reading
+                // from byte 0 of this file instead of 65536 gives 0x00 padding and fails here.
+                assert v[0u64] == 0x42u8 && v[1u64] == 0x49u8 && v[2u64] == 0x50u8 && v[15u64] == 0xabu8
+                assert v[FAR_ROW_LEN - 1u64] == 0x3cu8 && v[FAR_ROW_LEN - 2u64] == 0x35u8
+            },
+            .Refused { why } => { assert false },
+        }
+    }
+}
+
+test "a row past the window is a window limit, not a truncated file" {
+    provide { std.sys.SystemFs } {
+        let (ps, set) = far_set()?
+        // Every declared row of the far part is inside the file (the payload ends at EOF), so the
+        // payload verdict is `.Ok` even though the window stops short of it. This is the arm that keeps
+        // a future "fix" from turning unreachable-into-memory into corrupt-on-disk.
+        assert ps[1u64].verify_part_payload() == .Ok
+        assert set.verify_parts(ps) == .Ok
+        // And the same read at the same span does not become a refusal at the file's own end: 65536 +
+        // 288 is exactly the file size, so the boundary is inclusive.
+        match ps[1u64].read_span(far_path(1u64), Span { offset: FAR_ROW_OFFSET, len: FAR_ROW_LEN })? {
+            .Ok { bytes } => { assert bytes.len() == FAR_ROW_LEN },
+            .Refused { why } => { assert false },
+        }
+        match ps[1u64].read_span(far_path(1u64), Span { offset: FAR_ROW_OFFSET, len: FAR_ROW_LEN + 1u64 })? {
+            .Ok { bytes } => { assert false },
+            .Refused { why } => { assert why == .TruncatedFile },
+        }
+    }
+}
+
+/// Loads the tracked window-boundary pair and plans it.
+priv fn far_set() -> (Vec<Artifact>, SplitSet) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p0 = load_part_structure("pkg/gguf/fixtures/gguf/tiny_far_p0.gguf")?
+    let p1 = load_part_structure("pkg/gguf/fixtures/gguf/tiny_far_p1.gguf")?
+    let ps: Vec<Artifact> = Vec.new()
+    ps.push(move p0)
+    ps.push(move p1)
+    match plan_artifact_set(ps) {
+        .Ok { set } => (ps, set),
+        .Refused { why } => {
+            assert false
+            (ps, SplitSet { plan: SplitPlan { count: 0, declared_tensors: 0, slot_of_no: Vec.new() }, rows: Vec.new(), part_decls: Vec.new() })
+        },
+    }
+}
+
+priv fn far_path(which: u64) -> str {
+    if which == 0u64 { return "pkg/gguf/fixtures/gguf/tiny_far_p0.gguf" } else { return "pkg/gguf/fixtures/gguf/tiny_far_p1.gguf" }
+}

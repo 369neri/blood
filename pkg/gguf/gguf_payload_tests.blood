@@ -1,0 +1,47 @@
+/// The payload verdict asks one question: does the file hold the bytes its own table declares?
+///
+/// It must not ask a second one. The rule this file pins used to be "the highest declared tensor end,
+/// **padded up to `general.alignment`**, must fit past `data_offset`" - which quietly invents a
+/// requirement the format does not have: `general.alignment` governs where each tensor *starts*, not
+/// where the file ends. Measured on the operator's real Qwen4-35B-A3B PLE artifact (alignment 4096,
+/// one tensor): its last row ends exactly at end of file, 3,088 bytes short of an aligned end, so the
+/// old rule called a complete, loadable 11.5 GB model `.TruncatedFile`. The row numbers themselves are
+/// not my arithmetic - the same artifact's table was already checked row-for-row against this loader by
+/// `ops/gguf-real-check` (receipt `m1-loader-2026-12-31-build-01.md`).
+namespace gguf
+
+test "a complete artifact whose last row ends at end of file is not truncated" {
+    provide { std.sys.SystemFs } {
+        let a = load_artifact("pkg/gguf/fixtures/gguf/tiny_unpadded_tail.gguf")?
+        assert a.info.is_ok()
+        assert a.info.alignment == 4096u64
+        assert a.file_size == 4164u64
+        // data_offset 4096, one Q8_0 row of 68 bytes: the file ends at the row's last byte. That is a
+        // whole artifact, and a payload verdict that says otherwise refuses real models.
+        assert a.verify_payload() == .Ok
+    }
+}
+
+test "removing one declared byte from that same artifact is truncated" {
+    provide { std.sys.SystemFs } {
+        // The same generator, one byte of the row removed. This is the arm that keeps the corrected
+        // rule from being "stop checking": the shortfall is still named, still refused. A whole-file
+        // load reports it at the structure pass too (`file_size` is known there), so the expectation is
+        // the status, not `is_ok()`.
+        let a = load_artifact("pkg/gguf/fixtures/gguf/tiny_unpadded_short.gguf")?
+        assert a.file_size == 4163u64
+        assert a.info.status == .TruncatedFile
+        assert a.verify_payload() == .TruncatedFile
+    }
+}
+
+test "a part whose row sits past the loaded window still holds its own bytes" {
+    provide { std.sys.SystemFs } {
+        // The window-boundary part from `gguf_window_tests.blood`, asked as a payload question: its row
+        // at 65536 with 288 bytes ends exactly at EOF, so the payload verdict is `.Ok` even though the
+        // window stops short of it. Unreachable-into-memory and corrupt-on-disk are different facts, and
+        // collapsing them is what made a 64 KiB-aligned part look broken.
+        let a = load_part_structure("pkg/gguf/fixtures/gguf/tiny_far_p1.gguf")?
+        assert a.verify_part_payload() == .Ok
+    }
+}
