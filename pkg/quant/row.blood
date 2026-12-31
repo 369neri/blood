@@ -1,0 +1,79 @@
+/// The row bridge: artifact bytes in, weights out.
+///
+/// `dequant_q4_K` answers one packed block; a tensor is a *row* of blocks, and the bytes arrive with
+/// a ggml type tag and a declared element count from the tensor table (possibly a table merged out of
+/// several parts). Between those two sits the place where a wrong answer would be silent, so this file
+/// owns exactly that decision and nothing else:
+///
+///   * **which types this package can serve at all.** `pkg/gguf` carries a block *layout* for every
+///     ggml tag, so a byte slice for `Q8_0` or `IQ4_XS` slices and measures cleanly. Layout is not a
+///     decoder: answering those rows with an empty vector would make "no decoder" and "a row of zero
+///     weights" the same event to the caller. They are refused by name instead.
+///   * **the tail rule.** A row may declare fewer elements than its whole blocks carry (`ggml` pads a
+///     tensor whose `ne[0]` is not a block multiple). The decode clamps to the declared count; it
+///     never serves weights the tensor does not have.
+///   * **what a short payload means.** Fewer bytes than one block, a cut mid-block, or fewer whole
+///     blocks than the declared count needs: refused, not truncated to something that measures fine.
+///
+/// Pure Blood: `caps: []`, zero `unsafe`, zero FFI, and no dependency on `pkg/gguf` — the tag and the
+/// count come in as plain values, so the L1/L2 boundary holds in the shipped code.
+namespace quant
+
+/// The ggml type tag whose packed blocks this package decodes today (`gguf`'s block layout table
+/// agrees: 256 elements, 144 bytes). Every other tag is `.NoDecoder` until a decoder lands for it.
+pub const GGML_TYPE_Q4_K: u32 = 12u32
+
+/// Why a row produced no weights. One variant per question the operator can act on.
+@derive(Eq, Show)
+pub enum RowRefusal {
+    /// No decoder in this package for that ggml tag. Nothing is wrong with the artifact.
+    NoDecoder,
+    /// The row declares zero elements: there is no row to read.
+    EmptyRow,
+    /// The payload does not carry whole blocks, or not as many as the row declares.
+    Truncated,
+}
+
+/// A decoded row, or the named reason it was refused. An empty `Vec` is never the answer to a
+/// refusal, which is what makes the two distinguishable at a call site.
+pub enum RowOutcome {
+    Ok { weights: Vec<f32> },
+    Refused { why: RowRefusal },
+}
+
+/// Decodes `elements` weights of type `elem_type` out of `packed`, in weight order.
+///
+/// `elements` is what the tensor table declares (the product of its dimensions), not what the bytes
+/// happen to hold: a row shorter than its block span is clamped, a row longer than the span can only
+/// mean the payload is cut, and both answers are named rather than inferred from the vector's length.
+pub fn decode_row(elem_type: u32, packed: [u8], elements: u64) -> RowOutcome {
+    // The capability question is asked first: an unsupported tag is the louder fact than an empty
+    // declaration, and a caller that asked for `Q8_0` wants to hear about `Q8_0`.
+    if elem_type != GGML_TYPE_Q4_K {
+        return .Refused { why: .NoDecoder }
+    }
+    if elements == 0u64 {
+        return .Refused { why: .EmptyRow }
+    }
+    if packed.len() == 0u64 || packed.len() % Q4K_BLOCK_BYTES != 0u64 {
+        return .Refused { why: .Truncated }
+    }
+    let blocks: u64 = packed.len() / Q4K_BLOCK_BYTES
+    if elements > blocks * QK_K {
+        return .Refused { why: .Truncated }
+    }
+    let out: Vec<f32> = Vec.with_capacity(elements)
+    for b: u64 in 0..blocks {
+        if out.len() >= elements {
+            break
+        }
+        let at: u64 = b * Q4K_BLOCK_BYTES
+        let row: Vec<f32> = dequant_q4_K(packed[at..at + Q4K_BLOCK_BYTES])
+        // Only the last block can be partial, and only when the row clamps inside it.
+        let take: u64 = if out.len() + QK_K <= elements { QK_K } else { elements - out.len() }
+        for k: u64 in 0..take {
+            out.push(row[k])
+        }
+    }
+    return .Ok { weights: out }
+}
