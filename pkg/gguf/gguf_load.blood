@@ -59,7 +59,7 @@ pub fn Artifact.verify_payload(a: Artifact) -> Status {
     if !a.info.is_ok() {
         return a.info.status
     }
-    payload_status(a.tensors, a.info.alignment, a.info.data_offset, a.file_size)
+    payload_status(a.tensors, a.info.data_offset, a.file_size)
 }
 
 /// The same question asked of a **part**: does this file hold the payload its own table declares?
@@ -71,12 +71,15 @@ pub fn Artifact.verify_part_payload(a: Artifact) -> Status {
     if !a.table_available() {
         return a.info.status
     }
-    payload_status(a.tensors, a.info.alignment, a.info.data_offset, a.file_size)
+    payload_status(a.tensors, a.info.data_offset, a.file_size)
 }
 
-/// Shared payload arithmetic for a whole artifact and for a part: the highest declared tensor end,
-/// padded to the artifact's alignment, must fit inside `file_size` past `data_offset` without wrapping.
-priv fn payload_status(tensors: Vec<TensorInfo>, alignment: u64, data_offset: u64, file_size: u64) -> Status {
+/// Shared payload arithmetic for a whole artifact and for a part: the highest declared row end must fit
+/// inside `file_size` past `data_offset`, without wrapping. It is deliberately not padded up to
+/// `general.alignment`: that field says where a row **starts**, not where the file ends, and demanding
+/// the trailing gap refused the operator's complete 11.5 GB artifact by 3,088 bytes of padding that does
+/// not exist in the format. Pinned by `gguf_payload_tests.blood`.
+priv fn payload_status(tensors: Vec<TensorInfo>, data_offset: u64, file_size: u64) -> Status {
     let highest: u64 = 0u64
     for i: u64 in 0..tensors.len() {
         let t: TensorInfo = tensors[i]
@@ -85,8 +88,7 @@ priv fn payload_status(tensors: Vec<TensorInfo>, alignment: u64, data_offset: u6
             highest = end
         }
     }
-    let need: u64 = pad_up(highest, alignment)
-    if need > file_size || data_offset > file_size - need {
+    if highest > file_size || data_offset > file_size - highest {
         return .TruncatedFile
     }
     .Ok
@@ -177,23 +179,6 @@ priv fn collect_tensors(window: std.bytes.Bytes, info: Info, allow_split_table: 
 
 priv fn no_tensors() -> Vec<TensorInfo> {
     Vec.new()
-}
-
-/// Rounds `len` up to a multiple of `align` (a power of two, already validated by the parser),
-/// saturating instead of wrapping so a hostile table cannot make the payload check pass.
-priv fn pad_up(len: u64, align: u64) -> u64 {
-    if align <= 1u64 {
-        return len
-    }
-    let mask: u64 = align - 1u64
-    if len > 0xffff_ffff_ffff_ffffu64 - mask {
-        return 0xffff_ffff_ffff_ffffu64
-    }
-    let rest: u64 = len & mask
-    if rest == 0u64 {
-        return len
-    }
-    len + (align - rest)
 }
 
 /// Outcome of a positional payload read. A range problem is a refusal with a [[Status]], not an

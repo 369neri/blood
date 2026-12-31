@@ -65,7 +65,8 @@ pub enum Status {
     BadAlignment,
     /// Invalid tensor descriptor (empty/duplicate name, invalid dims/type, misaligned row or offset, non-contiguous strict offset, or overflow).
     BadTensor,
-    /// Tensor payload or aligned data section extends past `file_size` or overflows `u64`.
+    /// Tensor payload extends past `file_size` or overflows `u64`. The bound is the highest declared row
+    /// end: a file may end exactly at its last row, and `general.alignment` pads where rows *start*.
     TruncatedFile,
     /// Prefix is valid so far, but the header or tensor table continues past `buf.len()`.
     NeedMoreBytes,
@@ -871,6 +872,12 @@ pub fn inspect_strict(buf: [u8], file_size: u64) -> Info {
     let names: Vec<SpanEntry> = []
     let expected_offset: u64 = 0
     let expected_overflow = false
+    // The data-section bound asks whether the declared rows fit in the file, so it needs the highest
+    // actual row end. It must not reuse `expected_offset`: that cursor has already stepped past the
+    // final row into the alignment gap the NEXT tensor would start after, and a file is allowed to end
+    // at its last row. Feeding the cursor here demanded a trailing gap that `general.alignment` does not
+    // ask for - and real artifacts do not carry one.
+    let max_end: u64 = 0
     for ti in 0..info.tensor_count {
         let tensor = match read_tensor_desc(mut r, info.alignment) {
             .Ok { tensor } => tensor,
@@ -899,6 +906,9 @@ pub fn inspect_strict(buf: [u8], file_size: u64) -> Info {
             .Some(next_off) => expected_offset = next_off,
             .None => expected_overflow = true,
         }
+        if end > max_end {
+            max_end = end
+        }
         info.tensors_checked = (ti + 1).to_u32()
     }
     if first_duplicate_span(buf, mut names) is .Some(dup_idx) {
@@ -911,7 +921,7 @@ pub fn inspect_strict(buf: [u8], file_size: u64) -> Info {
         info.status = .TruncatedFile
         return info
     }
-    finalize_data_section(r.pos(), file_size, expected_offset, mut info)
+    finalize_data_section(r.pos(), file_size, max_end, mut info)
     if info.status == .Ok && info.split_count > 1 {
         info.status = .SplitArtifact
     }

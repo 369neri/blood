@@ -647,10 +647,16 @@ test "inspect_strict accepts valid contiguous aligned tensors and flat arrays" {
     let info = inspect_strict(buf.view_of(), 0)
     assert info.is_ok()
     assert info.tensors_checked == 2
-    // Second tensor is 20 bytes at offset 32 (unpadded end 52, 32-byte padded end 64).
+    // Second tensor is 20 bytes at offset 32, so the declared rows end at 52; a writer would pad the
+    // NEXT tensor's start out to 64, and that gap is real bytes between rows, but the file is allowed to
+    // end at 52. Demanding the trailing gap is what refused the operator's complete 11.5 GB artifact, so
+    // the bound here is the highest row end, not the aligned cursor - see `gguf_payload_tests.blood`.
+    // Note what strict mode still owns: the inter-row alignment chain below stays required, and strict
+    // and non-strict now differ only in that chain, not by 12 bytes of invented padding.
     assert inspect(buf.view_of(), info.data_offset + 52).is_ok()
     assert inspect_strict(buf.view_of(), info.data_offset + 64).is_ok()
-    assert inspect_strict(buf.view_of(), info.data_offset + 63).status == .TruncatedFile
+    assert inspect_strict(buf.view_of(), info.data_offset + 52).is_ok()
+    assert inspect_strict(buf.view_of(), info.data_offset + 51).status == .TruncatedFile
 
     // Non-default alignment (64) + quantized Q4_0 (type 2: 32 elems = 18 bytes -> padded to 64).
     let wq = Vec.new<u8>()
@@ -667,7 +673,9 @@ test "inspect_strict accepts valid contiguous aligned tensors and flat arrays" {
     let iq = inspect_strict(bq.view_of(), 0)
     assert iq.is_ok()
     assert inspect_strict(bq.view_of(), iq.data_offset + 128).is_ok()
-    assert inspect_strict(bq.view_of(), iq.data_offset + 127).status == .TruncatedFile
+    // Rows end at 68 (Q4_0 18 B at 0, F32 4 B at 64): exact end is whole, one byte short is refused.
+    assert inspect_strict(bq.view_of(), iq.data_offset + 68).is_ok()
+    assert inspect_strict(bq.view_of(), iq.data_offset + 67).status == .TruncatedFile
 }
 
 test "inspect_strict rejects non-contiguous, leading-gap, out-of-order, and overlapping offsets" {
