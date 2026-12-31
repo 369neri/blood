@@ -15,7 +15,12 @@ priv fn pdecl(count: u64, no: u64, total: u64, rows: u64) -> PartDecl {
     PartDecl { count: count, no: no, declared_tensors: total, tensor_rows: rows }
 }
 
-priv fn refused(decls: [PartDecl], want: SplitError) -> bool {
+/// Every case below is a two-part set, so the helper builds the vector itself: `plan_parts` borrows a
+/// `Vec<PartDecl>`, and the shape of that parameter is decided by the caller, not guessed here.
+priv fn refused(a: PartDecl, b: PartDecl, want: SplitError) -> bool {
+    let decls: Vec<PartDecl> = Vec.new()
+    decls.push(a)
+    decls.push(b)
     match plan_parts(decls) {
         .Refused { why } => why == want,
         .Ok { plan } => false,
@@ -52,28 +57,29 @@ test "part order does not matter: slot_of_no maps by declared split.no, not by i
 }
 
 test "two parts claiming the same split.no are refused" {
-    assert refused([pdecl(2u64, 0u64, 3u64, 2u64), pdecl(2u64, 0u64, 3u64, 1u64)], .DuplicatePartNo)
+    assert refused(pdecl(2u64, 0u64, 3u64, 2u64), pdecl(2u64, 0u64, 3u64, 1u64), .DuplicatePartNo)
 }
 
 test "a set missing a declared part is refused" {
-    assert refused([pdecl(2u64, 0u64, 3u64, 3u64)], .MissingPart)
+    // Three parts declared, two delivered: the gap is a missing part, not a disagreement.
+    assert refused(pdecl(3u64, 0u64, 3u64, 2u64), pdecl(3u64, 1u64, 3u64, 1u64), .MissingPart)
 }
 
 test "parts that disagree about split.count are refused" {
-    assert refused([pdecl(2u64, 0u64, 3u64, 2u64), pdecl(3u64, 1u64, 3u64, 1u64)], .PartCountDisagree)
+    assert refused(pdecl(2u64, 0u64, 3u64, 2u64), pdecl(3u64, 1u64, 3u64, 1u64), .PartCountDisagree)
 }
 
 test "parts that disagree about split.tensors.count are refused" {
-    assert refused([pdecl(2u64, 0u64, 3u64, 2u64), pdecl(2u64, 1u64, 4u64, 1u64)], .TotalDisagree)
+    assert refused(pdecl(2u64, 0u64, 3u64, 2u64), pdecl(2u64, 1u64, 4u64, 1u64), .TotalDisagree)
 }
 
 test "rows that do not sum to split.tensors.count are refused" {
     // Declares 3 tensors across the set but carries 2 + 2 = 4 rows.
-    assert refused([pdecl(2u64, 0u64, 3u64, 2u64), pdecl(2u64, 1u64, 3u64, 2u64)], .TensorCountMismatch)
+    assert refused(pdecl(2u64, 0u64, 3u64, 2u64), pdecl(2u64, 1u64, 3u64, 2u64), .TensorCountMismatch)
 }
 
 test "a set with no split declaration is not a split set" {
-    assert refused([pdecl(0u64, 0u64, 0u64, 3u64), pdecl(0u64, 1u64, 0u64, 1u64)], .NotSplit)
+    assert refused(pdecl(0u64, 0u64, 0u64, 3u64), pdecl(0u64, 1u64, 0u64, 1u64), .NotSplit)
 }
 
 test "the tracked split fixtures plan into one three-row table" {
@@ -82,9 +88,11 @@ test "the tracked split fixtures plan into one three-row table" {
         let p1 = load_part_structure("pkg/gguf/fixtures/gguf/tiny_split_p1.gguf")?
         // A part still reports itself as a part; the table is handed over for set validation only.
         assert p0.info.status == .SplitArtifact
-        assert p0.table_available() && p0.tensors.len() == 2u64
+        assert p0.table_available()
+        assert p0.tensors.len() == 2u64
         assert p1.info.status == .SplitArtifact
-        assert p1.table_available() && p1.tensors.len() == 1u64
+        assert p1.table_available()
+        assert p1.tensors.len() == 1u64
 
         let ps: Vec<Artifact> = Vec.new()
         ps.push(move p0)

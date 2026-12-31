@@ -922,17 +922,36 @@ pub fn inspect_strict(buf: [u8], file_size: u64) -> Info {
 ///
 /// Returns an empty iterator if `info.status != Status.Ok` or `info` carries an invalid
 /// alignment, tensor count, or tensor-table offset.
+/// Shared readiness check for a tensor cursor. `allow_split` relaxes **only** the structure-status
+/// half, for [[TensorIter.new_part]]: the table must still sit inside the header, the tensor count
+/// must be within limits, and the alignment must still be a sane power of two. Measured while adding
+/// split assembly: this guard, not the loader, is what left a part table-less — the refusal lived in
+/// two places, which is why reading a part needed a deliberate second constructor rather than a flag.
 pub fn TensorIter.new(info: Info) -> TensorIter {
-    if !info.is_ok()
-        || info.tensor_table_offset < HEADER_SIZE
-        || info.tensor_table_offset > info.header_end
-        || info.tensor_count > MAX_TENSORS
-        || !is_pow2(info.alignment)
-        || info.alignment > MAX_ALIGNMENT
-    {
+    if !iter_ready(info, false) {
         return TensorIter { pos: 0, remaining: 0, alignment: DEFAULT_ALIGNMENT }
     }
     TensorIter { pos: info.tensor_table_offset, remaining: info.tensor_count, alignment: info.alignment }
+}
+
+/// A cursor over the tensor table of a **part** of a split artifact. The table of a part is real and
+/// worth reading (it is how a part set is validated); what is not allowed is treating the part as a
+/// loadable model, and that refusal stays in [[load_artifact]] and in the plan.
+pub fn TensorIter.new_part(info: Info) -> TensorIter {
+    if !iter_ready(info, true) {
+        return TensorIter { pos: 0, remaining: 0, alignment: DEFAULT_ALIGNMENT }
+    }
+    TensorIter { pos: info.tensor_table_offset, remaining: info.tensor_count, alignment: info.alignment }
+}
+
+priv fn iter_ready(info: Info, allow_split: bool) -> bool {
+    let structure_ok: bool = info.is_ok() || (allow_split && info.status == .SplitArtifact)
+    structure_ok
+        && info.tensor_table_offset >= HEADER_SIZE
+        && info.tensor_table_offset <= info.header_end
+        && info.tensor_count <= MAX_TENSORS
+        && is_pow2(info.alignment)
+        && info.alignment <= MAX_ALIGNMENT
 }
 
 /// Returns how many tensor descriptors remain unread (drops to `0` on exhaustion or error).

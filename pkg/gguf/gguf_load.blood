@@ -168,7 +168,7 @@ priv fn collect_tensors(window: std.bytes.Bytes, info: Info, allow_split_table: 
         return out
     }
     let view: [u8] = std.bytes.Bytes.view_of(window)
-    let it: TensorIter = TensorIter.new(info)
+    let it: TensorIter = if allow_split_table { TensorIter.new_part(info) } else { TensorIter.new(info) }
     while it.next(view) is .Some(t) {
         out.push(t)
     }

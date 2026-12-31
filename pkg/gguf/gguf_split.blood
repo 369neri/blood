@@ -122,17 +122,151 @@ pub fn SplitSet.verify_parts(set: SplitSet, parts: Vec<Artifact>) -> Status {
 /// `0..count` exactly once, one `split.tensors.count` across all parts, and per-part row counts that
 /// sum to that total.
 ///
-/// RED (this commit): the rules above are not implemented — every input is refused. The gate in
-/// `gguf_split_tests.blood` is committed against this refusal so the assertions are seen failing
-/// before the validation exists.
-pub fn plan_parts(decls: [PartDecl]) -> PlanOutcome {
-    return .Refused { why: .NotSplit }
+/// Validates a declared part set: one `split.count` across all parts, `split.no` covering `0..count`
+/// exactly once, one `split.tensors.count` across all parts, and per-part row counts that sum to that
+/// total. Input order is irrelevant — `slot_of_no` maps by declared `split.no`.
+///
+/// Nothing here infers a set from file names or sizes: one file of a pair gives `.MissingPart`, and two
+/// unrelated files give a refusal naming the question that failed.
+pub fn plan_parts(decls: Vec<PartDecl>) -> PlanOutcome {
+    let n: u64 = decls.len()
+    if n == 0u64 {
+        return .Refused { why: .NotSplit }
+    }
+
+    // Is this a split set at all? Any part declaring more than one part makes it one. The parser
+    // already rejects `split.count` outside 1..=MAX_SPLIT_COUNT, so the ceiling is re-checked here
+    // only against declarations assembled by hand.
+    let count: u64 = 0u64
+    for i: u64 in 0..n {
+        if decls[i].count > count {
+            count = decls[i].count
+        }
+    }
+    if count <= 1u64 {
+        return .Refused { why: .NotSplit }
+    }
+    if count > MAX_SPLIT_COUNT {
+        return .Refused { why: .PartCountDisagree }
+    }
+
+    // Every part must speak about the same set: same count, and a `split.no` inside it.
+    for i: u64 in 0..n {
+        if decls[i].count != count || decls[i].no >= count {
+            return .Refused { why: .PartCountDisagree }
+        }
+    }
+
+    // One declared total across the set.
+    let total: u64 = decls[0u64].declared_tensors
+    for i: u64 in 0..n {
+        if decls[i].declared_tensors != total {
+            return .Refused { why: .TotalDisagree }
+        }
+    }
+
+    // `0..count` covered exactly once. Scanning per declared number keeps this at
+    // MAX_SPLIT_COUNT^2 comparisons or fewer and needs no indexed writes.
+    let slot_of_no: Vec<u64> = Vec.new()
+    for want: u64 in 0..count {
+        let found: u64 = n
+        for i: u64 in 0..n {
+            if decls[i].no == want {
+                if found != n {
+                    return .Refused { why: .DuplicatePartNo }
+                }
+                found = i
+            }
+        }
+        if found == n {
+            return .Refused { why: .MissingPart }
+        }
+        slot_of_no.push(found)
+    }
+
+    // The rows the parts carry must add up to what the set declares. This is the check that catches
+    // "I loaded part 1 of 912 tensors and called it a model".
+    let rows: u64 = 0u64
+    for i: u64 in 0..n {
+        if rows > 0xffff_ffff_ffff_ffffu64 - decls[i].tensor_rows {
+            return .Refused { why: .TensorCountMismatch }
+        }
+        rows = rows + decls[i].tensor_rows
+    }
+    if rows != total {
+        return .Refused { why: .TensorCountMismatch }
+    }
+
+    .Ok { plan: SplitPlan { count: count, declared_tensors: total, slot_of_no: slot_of_no } }
 }
 
-/// Builds a set from loaded artifacts: their declarations are checked by [[plan_parts]], then their
-/// tables are merged into one row list, refusing any set that names the same tensor twice.
-///
-/// RED (this commit): refuses everything; see [[plan_parts]].
+/// Builds a set from loaded artifacts: each part's declaration is read from its own header and table
+/// and checked by [[plan_parts]], then the tables are merged into one row list, refusing any set that
+/// names the same tensor in two parts.
 pub fn plan_artifact_set(parts: Vec<Artifact>) -> SetOutcome {
-    return .Refused { why: .NotSplit }
+    let n: u64 = parts.len()
+    if n == 0u64 {
+        return .Refused { why: .NotSplit }
+    }
+    let decls: Vec<PartDecl> = Vec.new()
+    for i: u64 in 0..n {
+        let a: Artifact = parts[i]
+        if a.info.status != .SplitArtifact {
+            // A whole file in the middle of a set is not a part, and a refused structure has no
+            // declaration worth trusting. Named separately, because the fixes differ.
+            if a.info.is_ok() {
+                return .Refused { why: .NotSplit }
+            }
+            return .Refused { why: .StructureRefused }
+        }
+        decls.push(PartDecl {
+            count: a.info.split_count,
+            no: a.info.split_no,
+            declared_tensors: a.info.split_tensors,
+            tensor_rows: a.tensors.len(),
+        })
+    }
+
+    let plan: SplitPlan = match plan_parts(decls) {
+        .Ok { plan } => plan,
+        .Refused { why } => return .Refused { why: why },
+    }
+
+    // Merge in input order; each row remembers which part holds its bytes.
+    let rows: Vec<SplitRow> = Vec.new()
+    for slot: u64 in 0..n {
+        let held: u64 = parts[slot].tensors.len()
+        for k: u64 in 0..held {
+            rows.push(SplitRow { part: slot, slot: k })
+        }
+    }
+
+    // The same tensor name in two parts is a corrupt set: one copy would win silently. The parser
+    // already rejects duplicate names inside one part, so only the cross-part case is left. Quadratic
+    // in rows, length-filtered first: a 3-row fixture set is 3 comparisons, a 912-row pair about
+    // 415k — a cost paid once per model load, not per token.
+    for a: u64 in 0..rows.len() {
+        let ra: SplitRow = rows[a]
+        for b: u64 in (a + 1u64)..rows.len() {
+            let rb: SplitRow = rows[b]
+            if row_names_eq(parts[ra.part], parts[ra.part].tensors[ra.slot],
+                            parts[rb.part], parts[rb.part].tensors[rb.slot]) {
+                return .Refused { why: .DuplicateTensorName }
+            }
+        }
+    }
+
+    .Ok { set: SplitSet { plan: plan, rows: rows, part_decls: decls } }
+}
+
+/// True when two tensor names carry the same bytes. Names are spans into their own part's window, so
+/// each side resolves against the window it came from; comparing offsets would compare positions in
+/// different files and call two different names equal.
+priv fn row_names_eq(pa: Artifact, ta: TensorInfo, pb: Artifact, tb: TensorInfo) -> bool {
+    if ta.name.len != tb.name.len {
+        return false
+    }
+    let .Some(xa) = ta.name.slice(pa.view()) else { return false }
+    let .Some(xb) = tb.name.slice(pb.view()) else { return false }
+    std.bytes.eq(xa, xb)
 }
