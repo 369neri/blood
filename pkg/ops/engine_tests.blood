@@ -1,25 +1,18 @@
 /// The join, pinned. Every case here aims at a question whose forgiving answer is a plausible model: a
-/// walk that mis-slices a row, a matvec that padded a short `x`, a destination sized to the inner
-/// extent instead to the rows, a handle that outlived the round it came from. Each produces numbers
-/// rather than an error, which is why the answers here are refusals and why each owns a case that
-/// reddens when the rule is deleted (`PKG=pkg/ops SWEEP=ops/ops-guard-sweep.py bash ops/guard-sweep.sh`
-/// in the product repo).
+/// walk that mis-slices a row, a matvec that padded a short `x`, a destination sized to the inner extent
+/// instead of to the rows, a handle that outlived the round it came from. Each of those produces numbers
+/// rather than an error, which is why the answers are refusals and why each owns a case that reddens
+/// when the rule is deleted — `PKG=pkg/ops SWEEP=ops/ops-guard-sweep.py bash ops/guard-sweep.sh` in the
+/// product repo checks exactly that.
 ///
-/// The fixture is `pkg/decode/fixtures/m3-tiny.gguf` — a whole `qwen2` model cut by the recipe in the
-/// product repo's `ops/m3-artifact.py`, its weights packed `q4_K`. It is the same tracked file
-/// `pkg/decode`'s card cases read, so the executor is proven against the bytes the card is proven
-/// against, at this commit, in a clean clone.
+/// The fixture is `pkg/decode/fixtures/m3-tiny.gguf`: a whole `qwen2` model cut by the product repo's
+/// `ops/m3-artifact.py`, its weights packed `q4_K`. It is the same tracked file `pkg/decode`'s card cases
+/// read, so the executor is proven against the bytes the card is proven against, at one commit, in a
+/// clean clone.
 ///
-/// Extents and dims are stamped by hand from that recipe (`N_EMBD` 256, `attn_q` `[256, 256]`);
-/// nothing here asks the seam what it thinks and then asserts the seam agrees with itself.
-///
-/// What is deliberately NOT tested, and why. The walk's `RowRange` and `RowWindow` arms cannot be
-/// reached from these entry points: the loop is bounded by `v.rows`, and `pkg/seam` already refuses an
-/// out-of-range row (its own `seam_tests` pins that at `View.row_span`). A case reaching them would
-/// need an artifact that cannot exist, and deleting the guard would leave the suite green — so they are
-/// recorded as defensive unreachability, not gates, and are left out of the mutation table. What is
-/// gated is the thing that can actually go wrong: that the walk read the right bytes, which a wrong row
-/// offset reddens through the agreement cases.
+/// Extents are stamped by hand from that recipe (`N_EMBD` 256, `attn_q` declared `[256, 256]`); nothing
+/// here asks the seam what it thinks and then asserts the seam agrees with itself. f32 rows are compared
+/// by bit pattern, not by `==`, so a NaN cannot make a lost sign bit look like a pass.
 namespace ops
 
 priv const M3_TINY: str = "pkg/decode/fixtures/m3-tiny.gguf"
@@ -28,23 +21,45 @@ priv const TOKEN_EMBD: str = "token_embd.weight"
 priv const N_EMBD: u64 = 256u64
 
 priv fn tiny_model() -> Option<seam.Model> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
-    let .Ok { model: m } = seam.open_model(M3_TINY) else {
-        assert_true(false)
-        return .None
+    match seam.open_model(M3_TINY) {
+        .Ok { model } => .Some(model),
+        .Refused { why, key } => {
+            std.r#test.fail_msg("${M3_TINY}: the seam refused it: ${std.text.show(why)} (${key})")
+            .None
+        }
+        .CardRefused { why, key } => {
+            std.r#test.fail_msg("${M3_TINY}: the card refused it: ${std.text.show(why)} (${key})")
+            .None
+        }
     }
-    return .Some(m)
 }
 
-priv fn view_of(m: seam.Model, name: str) -> Option<seam.View> needs { std.test.Asserts } {
-    let .Ok { view: v } = seam.view_for(m, name) else {
-        assert_true(false)
-        return .None
+priv fn view_of(label: str, m: seam.Model, name: str) -> Option<seam.View> needs { std.test.Asserts } {
+    match seam.view_for(m, name) {
+        .Ok { view } => .Some(view),
+        .Refused { why, key } => {
+            std.r#test.fail_msg("${label}: no view for ${name}: ${std.text.show(why)} (${key})")
+            .None
+        }
     }
-    return .Some(v)
 }
 
-/// A non-uniform input: a flat vector of ones would let a walk that repeated one row, or dropped the
-/// row index entirely, still print a plausible curve.
+priv fn grant(label: str, mut ws: tensor.Workspace, name: str, len: u64) -> Option<tensor.SlotId> needs { std.test.Asserts } {
+    match tensor.alloc(mut ws, name, [len, 1u64, 1u64, 1u64], 2u64) {
+        .Ok { slot } => .Some(slot),
+        .BadDims { name: got, why, .. } => {
+            std.r#test.fail_msg("${label}: bad shape for ${got}: ${std.text.show(why)}")
+            .None
+        }
+        .NoRoom { name: got, wanted, remaining } => {
+            std.r#test.fail_msg("${label}: no room for ${got}: wanted ${wanted}, only ${remaining} left")
+            .None
+        }
+    }
+}
+
+/// A non-uniform input. A flat vector of ones would let a walk that repeated one row, or dropped the row
+/// index entirely, still print a plausible curve.
 priv fn ramp(elements: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.new<f32>()
     while out.len() < elements {
@@ -56,146 +71,177 @@ priv fn ramp(elements: u64) -> Vec<f32> {
     return out
 }
 
-priv fn grant(ws: tensor.Workspace, name: str, rows: u64) -> Option<tensor.SlotId> needs { std.test.Asserts } {
-    let .Ok { slot: s } = ws.alloc(name, [rows, 1u64, 0u64, 0u64], 2u64) else {
-        assert_true(false)
-        return .None
-    }
-    return .Some(s)
-}
-
-/// Element for element, not within a band: both paths sum through the same `dot`, so any difference is
-/// a difference in the bytes they read.
-priv fn assert_same_rows(a: Vec<f32>, b: Vec<f32>) needs { std.test.Asserts } {
-    assert_eq(a.len(), b.len())
-    for i: u64 in 0u64..a.len() {
-        assert_eq(a[i], b[i])
+priv fn read_row(label: str, ws: tensor.Workspace, id: tensor.SlotId) -> Vec<f32> needs { std.test.Asserts } {
+    match tensor.row_of(ws, id) {
+        .Ok { values } => values,
+        .Retired { index } => {
+            std.r#test.fail_msg("${label}: slot ${index} is not live, so there is no row to read")
+            Vec.new<f32>()
+        }
     }
 }
 
-/// The gate M3's action 5 is judged on: the seam's row path and this package's own walk over the same
-/// packed tensor produce the same numbers.
-@test("pkg.ops.own_walk_and_seam_row_path_agree_on_packed_rows")
-fn own_walk_matches_seam_rows() {
-    let .Some(m) = tiny_model() else { return }
-    let .Some(v) = view_of(m, ATTN_Q) else { return }
-    assert_eq(v.elem_type, quant.GGML_TYPE_Q4_K)
-    assert_eq(v.row_elements, N_EMBD)
-    assert_eq(v.rows, N_EMBD)
-
-    let mut ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
-    let .Some(xs) = grant(ws, "x", N_EMBD) else { return }
-    let .Some(y1) = grant(ws, "y_ref", N_EMBD) else { return }
-    let .Some(y2) = grant(ws, "y_fused", N_EMBD) else { return }
-    let .Ok { written: _ } = ws.store(xs, ramp(N_EMBD).view()) else {
-        assert_true(false)
+priv fn same_rows(label: str, ws: tensor.Workspace, a: tensor.SlotId, b: tensor.SlotId) -> () needs { std.test.Asserts } {
+    let ra: Vec<f32> = read_row("${label}.a", ws, a)
+    let rb: Vec<f32> = read_row("${label}.b", ws, b)
+    if ra.len() != rb.len() {
+        std.r#test.fail_msg("${label}: the two paths wrote ${ra.len()} and ${rb.len()} elements")
         return
     }
-
-    let .Ok { rows: rows_a, written: wrote_a } = matvec_reference(ws, m, v, xs, y1) else {
-        assert_true(false)
-        return
+    for i: u64 in 0u64..ra.len() {
+        if std.f32.to_bits(ra[i]) != std.f32.to_bits(rb[i]) {
+            std.r#test.fail_msg("${label}: element ${i} disagrees: ${ra[i]} against ${rb[i]}")
+        }
     }
-    let .Ok { rows: rows_b, written: wrote_b } = matvec_fused(ws, m, v, xs, y2) else {
-        assert_true(false)
-        return
-    }
-    assert_eq(rows_a, N_EMBD)
-    assert_eq(rows_b, N_EMBD)
-    assert_eq(wrote_a, N_EMBD)
-    assert_eq(wrote_b, N_EMBD)
-
-    let .Ok { values: c1 } = ws.row_of(y1) else { assert_true(false); return }
-    let .Ok { values: c2 } = ws.row_of(y2) else { assert_true(false); return }
-    assert_eq(c1.len(), N_EMBD)
-    assert_same_rows(c1, c2)
-    // The rows of this tensor are different blocks, so a walk that reused one row, or read the whole
-    // tensor as one row, cannot pass this.
-    assert(c1[0u64] != c1[1u64])
-    assert(c1[0u64] != 0.0f32)
 }
 
-/// The same agreement on an unpacked tensor: the walk must not assume packing, and the element type
-/// must come from the view rather than from the op.
-@test("pkg.ops.own_walk_and_seam_agree_on_unpacked_rows")
-fn own_walk_matches_seam_rows_f32() {
-    let .Some(m) = tiny_model() else { return }
-    let .Some(v) = view_of(m, TOKEN_EMBD) else { return }
-    assert_eq(v.elem_type, quant.GGML_TYPE_F32)
-    assert_eq(v.row_elements, N_EMBD)
+test "the seam's row path and this package's own walk agree element for element on packed rows" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model() else { assert false }
+        let .Some(v) = view_of("packed", m, ATTN_Q) else { assert false }
+        assert v.elem_type == quant.GGML_TYPE_Q4_K
+        assert v.row_elements == N_EMBD
+        assert v.rows == N_EMBD
 
-    let mut ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
-    let .Some(xs) = grant(ws, "x", N_EMBD) else { return }
-    let .Some(y1) = grant(ws, "y_ref", N_EMBD) else { return }
-    let .Some(y2) = grant(ws, "y_fused", N_EMBD) else { return }
-    let .Ok { written: _ } = ws.store(xs, ramp(N_EMBD).view()) else {
-        assert_true(false)
-        return
+        let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(y1) = grant("y_ref", mut ws, "y_ref", N_EMBD) else { assert false }
+        let .Some(y2) = grant("y_fused", mut ws, "y_fused", N_EMBD) else { assert false }
+        match tensor.store(mut ws, xs, ramp(N_EMBD).view()) {
+            .Ok { written } => { assert written == N_EMBD },
+            .WrongExtent { name, expected, got } => {
+                std.r#test.fail_msg("x is ${expected} elements, the ramp wrote ${got}")
+            }
+            .Retired { index } => { std.r#test.fail_msg("slot ${index} was retired before the input was written") },
+        }
+
+        match matvec_reference(mut ws, m, v, xs, y1) {
+            .Ok { rows, written } => { assert rows == N_EMBD && written == N_EMBD },
+            _ => { std.r#test.fail_msg("the reference matvec over ${ATTN_Q} refused") },
+        }
+        match matvec_fused(mut ws, m, v, xs, y2) {
+            .Ok { rows, written } => { assert rows == N_EMBD && written == N_EMBD },
+            _ => { std.r#test.fail_msg("the fused matvec over ${ATTN_Q} refused") },
+        }
+
+        same_rows("packed agreement", ws, y1, y2)
+
+        // The rows of this tensor are different blocks, so a walk that reused one row, or read the whole
+        // tensor as one row, cannot pass. And nothing here may be zero: a walk that read no bytes writes
+        // zeros, and zeros are the most plausible wrong answer there is.
+        let c: Vec<f32> = read_row("packed output", ws, y1)
+        assert c.len() == N_EMBD
+        assert std.f32.to_bits(c[0u64]) != std.f32.to_bits(c[1u64])
+        assert std.f32.to_bits(c[0u64]) != std.f32.to_bits(0.0f32)
+        assert std.f32.to_bits(c[200u64]) != std.f32.to_bits(0.0f32)
     }
-    let .Ok { rows: _, written: _ } = matvec_reference(ws, m, v, xs, y1) else {
-        assert_true(false)
-        return
-    }
-    let .Ok { rows: _, written: _ } = matvec_fused(ws, m, v, xs, y2) else {
-        assert_true(false)
-        return
-    }
-    let .Ok { values: c1 } = ws.row_of(y1) else { assert_true(false); return }
-    let .Ok { values: c2 } = ws.row_of(y2) else { assert_true(false); return }
-    assert_same_rows(c1, c2)
-    assert(c1[3u64] != c1[4u64])
 }
 
-/// `x` is one number per element of a row. Both paths must refuse it with both figures: an op that
-/// padded a short vector or read past a long one leaves a matrix that is still a matrix.
-@test("pkg.ops.a_vector_that_is_not_the_row_extent_is_refused")
-fn x_extent_mismatch_is_refused() {
-    let .Some(m) = tiny_model() else { return }
-    let .Some(v) = view_of(m, ATTN_Q) else { return }
-    let mut ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
-    let .Some(xs) = grant(ws, "x", 8u64) else { return }
-    let .Some(y1) = grant(ws, "y", N_EMBD) else { return }
-    let want: MatvecOutcome = .Refused {
-        why: .XExtent { got: 8u64, want: N_EMBD },
-        key: ATTN_Q,
+test "the two paths agree on an unpacked tensor too, so the walk cannot assume packing" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model() else { assert false }
+        let .Some(v) = view_of("unpacked", m, TOKEN_EMBD) else { assert false }
+        assert v.elem_type == quant.GGML_TYPE_F32
+        assert v.row_elements == N_EMBD
+
+        let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(y1) = grant("y_ref", mut ws, "y_ref", N_EMBD) else { assert false }
+        let .Some(y2) = grant("y_fused", mut ws, "y_fused", N_EMBD) else { assert false }
+        match tensor.store(mut ws, xs, ramp(N_EMBD).view()) {
+            .Ok { written: _ } => {},
+            _ => { std.r#test.fail_msg("the input could not be written") },
+        }
+        match matvec_reference(mut ws, m, v, xs, y1) {
+            .Ok { rows: _, written: _ } => {},
+            _ => { std.r#test.fail_msg("the reference matvec over ${TOKEN_EMBD} refused") },
+        }
+        match matvec_fused(mut ws, m, v, xs, y2) {
+            .Ok { rows: _, written: _ } => {},
+            _ => { std.r#test.fail_msg("the fused matvec over ${TOKEN_EMBD} refused") },
+        }
+        same_rows("unpacked agreement", ws, y1, y2)
+        let c: Vec<f32> = read_row("unpacked output", ws, y1)
+        assert std.f32.to_bits(c[3u64]) != std.f32.to_bits(c[4u64])
     }
-    assert_eq(matvec_reference(ws, m, v, xs, y1), want)
-    assert_eq(matvec_fused(ws, m, v, xs, y1), want)
 }
 
-/// `y` is one number per row. A buffer sized to half the rows is the obvious mistake, and it produces
-/// an output of a plausible length for a matrix this tensor is not.
-@test("pkg.ops.a_destination_that_is_not_one_per_row_is_refused")
-fn y_extent_mismatch_is_refused() {
-    let .Some(m) = tiny_model() else { return }
-    let .Some(v) = view_of(m, ATTN_Q) else { return }
-    let mut ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
-    let .Some(xs) = grant(ws, "x", N_EMBD) else { return }
-    let .Ok { slot: ys } = ws.alloc("y", [64u64, 2u64, 0u64, 0u64], 2u64) else {
-        assert_true(false)
-        return
+test "a vector that is not one number per row element refuses, from both paths, with both figures" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model() else { assert false }
+        let .Some(v) = view_of("x extent", m, ATTN_Q) else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
+        let .Some(xs) = grant("x short", mut ws, "x", 8u64) else { assert false }
+        let .Some(y1) = grant("y", mut ws, "y", N_EMBD) else { assert false }
+        match matvec_reference(mut ws, m, v, xs, y1) {
+            .Refused { why: .XExtent { got, want }, key } => {
+                assert got == 8u64 && want == N_EMBD && key == ATTN_Q
+            }
+            .Refused { why, key } => {
+                std.r#test.fail_msg("a short x answered ${std.text.show(why)} (${key}); expected XExtent")
+            }
+            .Ok { rows, written } => {
+                std.r#test.fail_msg("a short x was accepted: rows ${rows} written ${written}")
+            }
+        }
+        match matvec_fused(mut ws, m, v, xs, y1) {
+            .Refused { why: .XExtent { got, want }, key } => {
+                assert got == 8u64 && want == N_EMBD && key == ATTN_Q
+            }
+            _ => { std.r#test.fail_msg("the fused path did not refuse a short x with XExtent") },
+        }
     }
-    let .Ok { tensor: yt } = ws.slot_of(ys) else { assert_true(false); return }
-    assert_eq(yt.extent, 128u64)
-    let want: MatvecOutcome = .Refused {
-        why: .YExtent { got: 128u64, want: N_EMBD },
-        key: ATTN_Q,
-    }
-    assert_eq(matvec_reference(ws, m, v, xs, ys), want)
-    assert_eq(matvec_fused(ws, m, v, xs, ys), want)
 }
 
-/// A handle from a retired round must name itself as retired. `Arena.at` traps on an out-of-range id,
-/// so without the liveness check the executor crashes inside a layer instead of refusing.
-@test("pkg.ops.a_retired_slot_is_refused_not_trapped")
-fn retired_slot_is_refused() {
-    let .Some(m) = tiny_model() else { return }
-    let .Some(v) = view_of(m, ATTN_Q) else { return }
-    let mut ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
-    let .Some(xs) = grant(ws, "x", N_EMBD) else { return }
-    let .Some(ys) = grant(ws, "y", N_EMBD) else { return }
-    assert_eq(ws.retire(), 2u64)
-    let want: MatvecOutcome = .Refused { why: .RetiredSlot { index: xs.index() }, key: ATTN_Q }
-    assert_eq(matvec_reference(ws, m, v, xs, ys), want)
-    assert_eq(matvec_fused(ws, m, v, xs, ys), want)
+test "a destination that is not one number per row refuses, and the figures say which check fired" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model() else { assert false }
+        let .Some(v) = view_of("y extent", m, ATTN_Q) else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        // 64 x 2: a legal shape, an extent of 128, and not one number per row of a 256-row tensor.
+        let .Some(ys) = grant("y short", mut ws, "y", 128u64) else { assert false }
+        match matvec_reference(mut ws, m, v, xs, ys) {
+            .Refused { why: .YExtent { got, want }, key } => {
+                assert got == 128u64 && want == N_EMBD && key == ATTN_Q
+            }
+            .Refused { why, key } => {
+                std.r#test.fail_msg("a short y answered ${std.text.show(why)} (${key}); expected YExtent from the pre-check")
+            }
+            .Ok { rows, written } => {
+                std.r#test.fail_msg("a short y was accepted: rows ${rows} written ${written}")
+            }
+        }
+        match matvec_fused(mut ws, m, v, xs, ys) {
+            .Refused { why: .YExtent { got, want }, key } => {
+                assert got == 128u64 && want == N_EMBD && key == ATTN_Q
+            }
+            _ => { std.r#test.fail_msg("the fused path did not refuse a short y with YExtent") },
+        }
+    }
+}
+
+test "a handle from a retired round names itself as retired, and names which handle" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model() else { assert false }
+        let .Some(v) = view_of("retired", m, ATTN_Q) else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(ys) = grant("y", mut ws, "y", N_EMBD) else { assert false }
+        assert tensor.retire(mut ws) == 2u64
+        // `Arena.at` traps on an out-of-range id; without the liveness check this case aborts the run
+        // instead of refusing, and a crash inside a layer is not an answer the operator can act on.
+        match matvec_reference(mut ws, m, v, xs, ys) {
+            .Refused { why: .RetiredSlot { index }, key } => {
+                assert index == xs.index() && key == ATTN_Q
+            }
+            _ => { std.r#test.fail_msg("a retired handle was not refused as retired by the reference path") },
+        }
+        match matvec_fused(mut ws, m, v, xs, ys) {
+            .Refused { why: .RetiredSlot { index }, key } => {
+                assert index == xs.index() && key == ATTN_Q
+            }
+            _ => { std.r#test.fail_msg("a retired handle was not refused as retired by the fused path") },
+        }
+    }
 }
