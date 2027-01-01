@@ -15,9 +15,9 @@ test "QuantDot answers the walk fused.blood walks" {
     let direct: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
     let served: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
     gemv_q4_k(packed, s.rows, blocks, x, mut direct)
-    let ran: bool = (try provide { DotScalar } { QuantDot.gemv(packed, s.rows, blocks, x, mut served) }) is .Ok
-    assert ran
-    // Same walk, same additions, in the same order: this is bit-for-bit, not a tolerance.
+    provide { DotScalar } { QuantDot.gemv(packed, s.rows, blocks, x, mut served)? }
+    // Same walk, same additions, in the same order: bit-for-bit, not a tolerance. A provider that
+    // drifted from fused.blood's order would fail here and not in the timing run.
     for i: u64 in 0..s.rows {
         assert direct[i] == served[i]
     }
@@ -36,7 +36,12 @@ test "QuantDot refuses a buffer short of the declared rows" {
         short.push(packed[i])
     }
     assert short.len() == keep
-    let refused: bool = (try provide { DotScalar } { QuantDot.gemv(short, s.rows, blocks, x, mut y) }) is .Err
+    let refused: bool = false
+    try {
+        provide { DotScalar } { QuantDot.gemv(short, s.rows, blocks, x, mut y)? }
+    } catch {
+        DotError.BufferTooSmall { .. } => { refused = true }
+    }
     assert refused
 }
 
@@ -47,9 +52,9 @@ test "one byte of the payload moves the output - the walk reads the bytes" {
     let blocks: u64 = blocks_per_row(s.k)
     let a: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
     let b: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
-    provide { DotScalar } { QuantDot.gemv(packed, s.rows, blocks, x, mut a) }
-    // The first nibble byte of block 0, flipped. A provider that ignored the payload would pass a
-    // comparison test on two identical payloads and fail here.
+    provide { DotScalar } { QuantDot.gemv(packed, s.rows, blocks, x, mut a)? }
+    // The first nibble byte of block 0, flipped. A provider that ignored the payload would agree with
+    // itself on two identical payloads and fail here.
     let flipped: Vec<u8> = Vec.with_capacity(packed.len())
     for i: u64 in 0..packed.len() {
         if i == quant.Q4K_HEADER_BYTES {
@@ -58,6 +63,6 @@ test "one byte of the payload moves the output - the walk reads the bytes" {
             flipped.push(packed[i])
         }
     }
-    provide { DotScalar } { QuantDot.gemv(flipped, s.rows, blocks, x, mut b) }
+    provide { DotScalar } { QuantDot.gemv(flipped, s.rows, blocks, x, mut b)? }
     assert a[0u64] != b[0u64]
 }
