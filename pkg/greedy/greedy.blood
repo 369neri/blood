@@ -1,0 +1,71 @@
+/// The greedy step: one row of logits in, one token id out.
+///
+/// This is the smallest piece of the decode path that can make two runs of the *same* artifact answer
+/// with different ids, which is why it is a package of its own rather than a loop inside an executor.
+/// M3's milestone gate compares one artifact run through the bound math path against the same artifact
+/// run through our own kernels, and the claim is a **byte-identical token stream**. Bit-for-bit does not
+/// survive a multiply (recorded at M2: accumulation order, SIMD repack and backend choice all move the
+/// low bits), so the two paths are allowed to disagree in the last bits of a logit. What they may not
+/// disagree about is the id that comes out. Everything in this function is chosen so that the step from
+/// numbers to ids adds nothing of its own: no clock, no random draw, no container order, no threshold.
+///
+/// Four decisions, each pinned by a named case in `greedy_tests.blood` and each broken in turn by
+/// `ops/greedy-guard-sweep.py` in the product repo (a refusal rule no case can break is a comment, not
+/// a gate — measured 2027-01-01, when six model-card guards were deleted on the build lane and the
+/// suite stayed green; `ops/guard-sweep.sh` exists because of it):
+///
+///   1. **an empty row refuses.** `0` is a valid token id — usually pad or BOS — so answering with it
+///      invents a token rather than reporting that there was nothing to choose between.
+///   2. **the comparison never runs against a seed that is not in the row.** The first candidate wins
+///      outright (`i == 0`), so the running maximum starts as a value the model actually produced. A
+///      best seeded at `0.0` looks harmless and returns token 0 forever, because every logit in a real
+///      row is a log-probability and therefore negative.
+///   3. **a strict `>` keeps the lowest index on a tie.** `>=` would keep the last, and quantized math
+///      really does put two equal logits on a row; a stream that depends on which of two equal numbers
+///      the scan reached last is not reproducible.
+///   4. **a candidate that is not a finite number refuses the whole row** and names its position,
+///      rather than being skipped. Skipping is the forgiving answer and it still returns a plausible
+///      id — from numbers that were never a distribution. `+INFINITY` would otherwise *win* the scan,
+///      and `-INFINITY` is not a very small logit, it is a value outside the numbers. This is a
+///      decision, overridable, and the case that pins it has to change with it.
+///
+/// What is deliberately absent: temperature, top-k, top-p, min-p, penalties. Those are L4 sampler
+/// features; M3 is CPU greedy, and every one of them would put a threshold or a random draw between
+/// the two math paths this package exists to compare.
+namespace greedy
+
+/// A token id, or the reason there is none.
+pub enum TokenOutcome {
+    Ok { token: u64 },
+    /// The row held no candidate at all. Not the same as "the best candidate is token 0".
+    Empty,
+    /// Candidate `at` was not a finite number, so the row cannot be ordered. `at` is the index the
+    /// caller would have to look at upstream — a logit does not go non-finite by itself.
+    Poisoned { at: u64 },
+}
+
+/// The id of the largest finite candidate in a row of logits.
+///
+/// `logits` is indexed the way the artifact's output tensor is indexed, so the returned id is a row of
+/// `token_embd.weight` — the seam can already address that row by token id, which is what makes the
+/// greedy step and the embedding lookup speak the same numbering.
+pub fn greedy_token(logits: [f32]) -> TokenOutcome {
+    if logits.len() == 0u64 {
+        return .Empty
+    }
+    let best: u64 = 0u64
+    let best_value: f32 = 0.0
+    for i: u64 in 0u64..logits.len() {
+        let v: f32 = logits[i]
+        if !std.f32.is_finite(v) {
+            return .Poisoned { at: i }
+        }
+        // Decision 2: candidate 0 is taken outright, so `best_value` is never compared before it holds
+        // a number from the row. Delete this arm and a row of all-negative logits answers token 0.
+        if i == 0u64 || v > best_value {
+            best = i
+            best_value = v
+        }
+    }
+    return .Ok { token: best }
+}
