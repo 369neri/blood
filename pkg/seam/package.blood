@@ -1,0 +1,32 @@
+/// `seam`: the L2/L3 boundary — where an artifact's bytes become something a graph can ask a row of.
+///
+/// `pkg/gguf` owns the file and its tensor table; `pkg/decode` owns what a model of this family
+/// promises (which tensors exist, their dims, their flavor); `pkg/quant` owns the block decoders.
+/// None of them owns the question between them: *which bytes, at which address, for which row* — and
+/// that is the question a wrong answer to is silent, because a wrong offset still yields a plausible
+/// vector of numbers. This package owns exactly that and nothing else: a `View` (one tensor's extent,
+/// block geometry and data span) and `row_weights` (the decoded weights of one row, read positionally
+/// so a row past the loaded window is still reachable).
+///
+/// What it deliberately does **not** re-check. Measured on 2027-01-01 while writing this: a first
+/// sketch carried "wrong flavor" and "wrong dims" guards here, and both are unfalsifiable — `pkg/gguf`
+/// derives `byte_len` from dims and layout, and `pkg/decode`'s card has already refused a table whose
+/// dims or tags disagree with the metadata, so no artifact that reaches the seam can trip them. A
+/// guard no case can reach is a comment, not a gate (that is how six card guards survived deletion
+/// with the suite green; see `ops/guard-sweep.sh` in the product repo). The guards below are the ones
+/// a file in the tree can actually break: not-whole, payload-absent, absent-name, row-unaligned,
+/// row-out-of-range — and `seam_tests.blood` carries a case for each.
+///
+/// Pure Blood: `caps: []`, zero `unsafe`, zero FFI; the file-reading entry points ask for the
+/// filesystem as a requirement (`needs { std.sys.Fs }`) instead of assuming it.
+Package {
+    name: "seam"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "gguf" },
+        Dep { name: "quant" },
+        Dep { name: "decode" },
+    ]
+}

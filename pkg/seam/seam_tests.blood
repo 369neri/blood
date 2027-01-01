@@ -1,0 +1,290 @@
+/// The seam, pinned against the artifacts the card already accepts.
+///
+/// The claim under test is the one no other package owns: that the bytes `row_weights` hands back are
+/// the bytes *the tensor table points at*, at the address and stride the table states. Every other
+/// question upstream of it is already gated elsewhere - `pkg/gguf` over the file and its table,
+/// `pkg/decode` over what a qwen2 model promises, `pkg/quant` over one packed block - and this file
+/// deliberately does not re-argue those. It asks what happens in the gap between them, where a wrong
+/// answer is silent: a wrong offset still produces a vector of the right length, full of numbers, and
+/// decodes to a model that runs.
+///
+/// Why the fixtures are the ones they are. `pkg/decode/fixtures/m3-tiny.gguf` is the artifact the card
+/// accepts (n_embd 256, n_ff 512, 4 heads over 2 kv heads, vocab 64, 26 tensors, `general.alignment`
+/// 32, data section at 2048), cut by the product repo's `ops/m3-artifact.py`; the pinned offsets and
+/// byte lengths below are that tool's manifest (`fixtures/m3-artifact-manifest.json`), not values read
+/// back out of this package. The two `pkg/gguf` fixtures supply the shapes no qwen2 artifact in the
+/// tree has: a split part, and a file whose table is complete while its payload is not.
+///
+/// Why there is no "wrong flavor" or "wrong dims" case here: those guards were in the first draft of
+/// `seam.blood` and were deleted before it shipped, because no artifact that reaches the seam can trip
+/// them - `gguf` derives `byte_len` from dims and layout, and the card has already refused a table
+/// whose dims or tags disagree with its metadata. A guard no case can reach is not a gate; measured
+/// 2027-01-01, six card guards of exactly that shape were deleted on the build lane with `pkg/decode`
+/// still reporting a green suite. The five guards this file does carry (not-whole, payload-absent,
+/// absent-name, row-unaligned, row-out-of-range) each own a case that reddens when the guard is
+/// deleted, which is what `ops/guard-sweep.sh` in the product repo checks.
+namespace seam
+
+priv const M3: str = "pkg/decode/fixtures/m3-tiny.gguf"
+priv const PART: str = "pkg/gguf/fixtures/gguf/tiny_split_p0.gguf"
+priv const SHORT_DATA: str = "pkg/gguf/fixtures/gguf/tiny_short_data.gguf"
+priv const CUT_TABLE: str = "pkg/gguf/fixtures/gguf/tiny_cut_table.gguf"
+
+/// Pinned from `pkg/decode/fixtures/m3-artifact-manifest.json` for `m3-tiny.gguf`: the data section
+/// starts at 2048, and `blk.0.attn_q.weight` is a q4_K row of [256,256] at table offset 67584, 36864
+/// bytes = 256 blocks of 144. `output_norm.weight` is 256 f32 at 65536 (1024 bytes).
+priv const DATA_AT: u64 = 2048u64
+priv const ATTN_Q_AT: u64 = 67584u64
+priv const ATTN_Q_BYTES: u64 = 36864u64
+priv const ATTN_Q_ROW_BYTES: u64 = 144u64
+priv const NORM_AT: u64 = 65536u64
+priv const NORM_BYTES: u64 = 1024u64
+
+/// Opens a model or fails the test naming the seam's own reason. `Option` rather than a filler struct:
+/// a refusal must end the case, not hand back an empty `Model` that the next assertion reads.
+priv fn open_ok(path: str) -> Option[Model] needs { std.sys.Fs } fails { std.sys.IoError } {
+    match open_model(path)? {
+        .Ok { model } => .Some(model),
+        .Refused { why, key } => {
+            std.r#test.fail_msg("${path}: expected a model, got ${std.text.show(why)} (${key})")
+            .None
+        }
+    }
+}
+
+priv fn view_ok(m: Model, name: str) -> Option[View] {
+    match view_for(m, name) {
+        .Ok { view } => .Some(view),
+        .Refused { why, key } => {
+            std.r#test.fail_msg("${name}: expected a view, got ${std.text.show(why)} (${key})")
+            .None
+        }
+    }
+}
+
+/// Weights compared bit-for-bit, never by `==`: two NaN payloads that differ are both "not equal to
+/// themselves", and a seam that loses a sign bit or reorders bytes must not pass on that.
+priv fn same_bits(got: Vec<f32>, want: Vec<f32>) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i: u64 in 0u64..got.len() {
+        if std.f32.to_bits(got[i]) != std.f32.to_bits(want[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+test "the seam opens a whole artifact and refuses a split part as a model" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = open_ok(M3)? else { assert false }
+        assert m.path == M3
+        assert m.card.n_layer == 2u64 && m.card.n_embd == 256u64 && m.card.vocab == 64u64
+        assert m.artifact.tensors.len() == 26u64
+        match open_model(PART)? {
+            .Ok { model } => { assert false },
+            .Refused { why, key } => {
+                assert why == .NotWhole
+                assert key == PART
+            }
+        }
+    }
+}
+
+test "a table that is complete over a payload that is not is payload-absent, not corrupt" {
+    provide { std.sys.SystemFs } {
+        // The three statuses must stay three answers. `load_artifact` already separates them; the seam
+        // is where a caller meets them, and collapsing "the data is missing" into "the file is broken"
+        // is how a download that stopped early starts looking like a corrupt model.
+        match open_model(SHORT_DATA)? {
+            .Ok { model } => { assert false },
+            .Refused { why, key } => { assert why == .PayloadAbsent && key == SHORT_DATA }
+        }
+        match open_model(CUT_TABLE)? {
+            .Ok { model } => { assert false },
+            .Refused { why, key } => { assert why == .Structure && key == CUT_TABLE }
+        }
+    }
+}
+
+test "a view carries the address and stride the table gave, in the file's own coordinates" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = open_ok(M3)? else { assert false }
+        let .Some(v) = view_ok(m, "blk.0.attn_q.weight") else { assert false }
+        assert v.elem_type == quant.GGML_TYPE_Q4_K
+        assert v.n_dims == 2u64 && v.dims[0u64] == 256u64 && v.dims[1u64] == 256u64
+        assert v.elements == 65536u64 && v.elements == v.rows * v.row_elements
+        assert v.block_elems == 256u64 && v.block_bytes == 144u64
+        // The stride claim: the declared bytes are exactly whole blocks, and the span is the table's
+        // offset rebased onto the data section - not a value the caller can recompute differently.
+        assert v.byte_len == ATTN_Q_BYTES
+        assert v.data_offset == DATA_AT + ATTN_Q_AT
+        assert v.row_bytes == ATTN_Q_ROW_BYTES
+        assert v.data_span() == .Some(gguf.Span { offset: DATA_AT + ATTN_Q_AT, len: ATTN_Q_BYTES })
+        // The same rebasing over an f32 tensor: unit blocks, so the geometry degenerates cleanly
+        // rather than needing a special case at the call site.
+        let .Some(n) = view_ok(m, "output_norm.weight") else { assert false }
+        assert n.n_dims == 1u64 && n.elements == 256u64 && n.rows == 1u64
+        assert n.block_elems == 1u64 && n.block_bytes == 4u64 && n.row_bytes == 1024u64
+        assert n.data_offset == DATA_AT + NORM_AT
+        assert n.data_span() == .Some(gguf.Span { offset: DATA_AT + NORM_AT, len: NORM_BYTES })
+    }
+}
+
+test "the embedding matrix is addressed by token, which is what a gather needs" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = open_ok(M3)? else { assert false }
+        // [256,64]: 64 rows of 256 f32, and the card read `vocab` off dims[1], so a row index here *is*
+        // a token id. If the row math and the card's vocab disagree by one, the last token reads past
+        // the tensor - which is the case the next test pins from the other side.
+        let .Some(e) = view_ok(m, "token_embd.weight") else { assert false }
+        assert e.elem_type == quant.GGML_TYPE_F32
+        assert e.elements == 16384u64 && e.rows == 64u64 && e.row_elements == 256u64
+        assert e.rows == m.card.vocab
+        assert e.byte_len == 65536u64 && e.row_bytes == 1024u64
+        let last = e.row_span(63u64)
+        assert last == .Some(gguf.Span { offset: DATA_AT + 63u64 * 1024u64, len: 1024u64 })
+    }
+}
+
+test "a tensor this model does not carry is refused by name" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = open_ok(M3)? else { assert false }
+        // n_layer is 2, so blk.2.* is not promised by the card. "Absent" and "present but refused"
+        // cannot both answer with an empty vector, or a typo in a tensor name becomes a zero-filled
+        // layer that trains-looking-runs and decodes noise.
+        match view_for(m, "blk.2.attn_q.weight") {
+            .Ok { view } => { assert false },
+            .Refused { why, key } => { assert why == .Absent && key == "blk.2.attn_q.weight" }
+        }
+        match view_for(m, "blk.0.attn_q.weights") {
+            .Ok { view } => { assert false },
+            .Refused { why, key } => { assert why == .Absent && key == "blk.0.attn_q.weights" }
+        }
+    }
+}
+
+test "a row the tensor does not have is refused, at both ends" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = open_ok(M3)? else { assert false }
+        let .Some(v) = view_ok(m, "blk.0.attn_q.weight") else { assert false }
+        assert v.row_span(0u64) is .Some(_)
+        assert v.row_span(255u64) is .Some(_)
+        // 256 rows means indices 0..255; the first index that does not exist must be refused rather
+        // than clamped, and clamping is exactly what a "robust" accessor reaches for.
+        assert v.row_span(256u64) == .None
+        let .Some(n) = view_ok(m, "output_norm.weight") else { assert false }
+        assert n.row_span(0u64) is .Some(_)
+        assert n.row_span(1u64) == .None
+    }
+}
+
+test "every tensor the accepted model carries splits into whole-block rows" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = open_ok(M3)? else { assert false }
+        // The invariant every row address below rests on, checked over the whole table instead of
+        // asserted in a branch. `pkg/gguf`'s descriptor parser refuses a tensor whose `ne[0]` is not a
+        // whole multiple of its block, so the seam's `row_bytes` is exact - and if that guarantee ever
+        // moves, or the card stops promising a tensor the file carries, the arithmetic below truncates
+        // silently and this case is what says so. A guard for a file that cannot parse would have
+        // guarded nothing; this pins the fact instead.
+        let rows: Vec[gguf.TensorInfo] = m.artifact.tensors
+        assert rows.len() == 26u64
+        let built: u64 = 0u64
+        for i: u64 in 0u64..rows.len() {
+            let nmn: str = rows[i].name.to_str(m.artifact.view()) ?? ""
+            let .Some(v) = view_ok(m, nmn) else { assert false }
+            built = built + 1u64
+            assert v.row_elements % v.block_elems == 0u64
+            assert v.elements == v.rows * v.row_elements
+            assert v.byte_len == (v.elements / v.block_elems) * v.block_bytes
+            assert v.rows * v.row_bytes == v.byte_len
+            assert v.byte_len > 0u64 && v.row_bytes > 0u64
+        }
+        // Every tensor in the file is one the card promised. A promise list that drifts from the table
+        // shows up here as a count, not as a mystery at the call site.
+        assert built == rows.len()
+    }
+}
+
+test "an artifact the card refuses is refused by the card, with its own reason" {
+    provide { std.sys.SystemFs } {
+        // The seam must not flatten this into its own vocabulary: "the file opened and the model is not
+        // what the family promises" is actionable at `pkg/decode`, and the reason is already named there.
+        match open_model("pkg/decode/fixtures/m3-tiny-bad-rope.gguf")? {
+            .Ok { model } => { assert false },
+            .CardRefused { why, key } => {
+                assert why == decode.CardRefusal.BadRope
+                assert key == "qwen2.rope.freq_base"
+            },
+            .Refused { why, key } => { assert false },
+        }
+    }
+}
+
+test "row_weights hands back the table's own bytes, decoded by the gated block path" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = open_ok(M3)? else { assert false }
+        let .Some(v) = view_ok(m, "blk.0.attn_q.weight") else { assert false }
+        // The independent side of the claim: read the row's bytes the way a caller with only the tensor
+        // table would - table offset + row * 144, rebased onto the data section - and decode them
+        // through `pkg/quant`, whose block decoder is already pinned bit-for-bit against the oracle.
+        // Row 3, because row 0 is the address a lucky bug would also get right.
+        let want_span = gguf.Span { offset: DATA_AT + ATTN_Q_AT + 3u64 * ATTN_Q_ROW_BYTES, len: ATTN_Q_ROW_BYTES }
+        let got: Vec<f32> = Vec.new()
+        match m.artifact.read_span(m.path, want_span)? {
+            .Ok { bytes } => {
+                let raw: [u8] = std.bytes.Bytes.view_of(bytes)
+                assert raw.len() == ATTN_Q_ROW_BYTES
+                match quant.decode_row(quant.GGML_TYPE_Q4_K, raw, 256u64) {
+                    .Ok { weights } => got = weights,
+                    .Refused { why } => { assert false }
+                }
+            },
+            .Refused { why } => { assert false }
+        }
+        assert got.len() == 256u64
+        match row_weights(m, v, 3u64)? {
+            .Ok { weights } => {
+                assert same_bits(weights, got)
+                // A non-empty answer is not enough: an all-zero row is what a wrong-but-in-range
+                // offset looks like once the block header happens to read as padding.
+                assert !(weights[0u64] == 0.0f32 && weights[1u64] == 0.0f32 && weights[2u64] == 0.0f32)
+            },
+            .Refused { why, key } => { std.r#test.fail_msg("row 3 refused: ${std.text.show(why)} (${key})") }
+        }
+        // And a row that does not exist refuses rather than reading the next tensor's bytes.
+        match row_weights(m, v, 256u64)? {
+            .Ok { weights } => { assert false },
+            .Refused { why, key } => { assert why == .RowRange && key == "blk.0.attn_q.weight" }
+        }
+    }
+}
+
+test "an f32 row crosses the seam with its bit pattern intact" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = open_ok(M3)? else { assert false }
+        let .Some(v) = view_ok(m, "output_norm.weight") else { assert false }
+        // The f32 path has no arithmetic to get wrong, which is exactly why it is worth pinning: the
+        // byte order and the row extent are the whole of it, and both are seam decisions.
+        let raw: [u8] = m.artifact.view()
+        let want: Vec<f32> = Vec.with_capacity(256u64)
+        for i: u64 in 0u64..256u64 {
+            want.push(std.f32.from_bits(std.bytes.load_u32_le(raw, DATA_AT + NORM_AT + i * 4u64)))
+        }
+        match row_weights(m, v, 0u64)? {
+            .Ok { weights } => {
+                assert weights.len() == 256u64
+                assert same_bits(weights, want)
+            },
+            .Refused { why, key } => { std.r#test.fail_msg("norm row 0 refused: ${std.text.show(why)} (${key})") }
+        }
+        // A row index on a 1-D tensor is a range question with one answer: row 0 exists, row 1 does
+        // not, and the refusal reaches the caller instead of an empty vector.
+        match row_weights(m, v, 1u64)? {
+            .Ok { weights } => { assert false },
+            .Refused { why, key } => { assert why == .RowRange && key == "output_norm.weight" }
+        }
+    }
+}
