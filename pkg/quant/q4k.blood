@@ -12,7 +12,10 @@ pub const QK_K: u64 = 256
 /// Packed bytes per q4_K block (asserted against the reference header when the vectors were cut).
 pub const Q4K_BLOCK_BYTES: u64 = 144
 /// Bytes of a q4_K block that hold the header: two fp16 super-block scales plus 12 scale/min bytes.
-priv const Q4K_HEADER_BYTES: u64 = 16
+/// Bytes of a q4_K block that hold the header: two fp16 super-block scales plus 12 scale/min bytes.
+/// Public because a fused path (`q4kbench`) must know where the nibbles start without materializing
+/// the block's weights; the offset stays owned here so both paths read one layout.
+pub const Q4K_HEADER_BYTES: u64 = 16
 
 // The fp16 widening this format needs lives in `fp16.blood` with one owner, because q8_0 needs the
 // identical semantics; `f16_to_f32` is called below.
@@ -20,9 +23,13 @@ priv const Q4K_HEADER_BYTES: u64 = 16
 /// Sub-block multiplier for the `j`-th of the eight 32-weight sub-blocks. The 12 scale/min bytes
 /// hold 6-bit fields laid out asymmetrically: the first four sub-blocks take a whole low six bits
 /// each, the later four splice their top two bits out of neighbouring bytes.
+///
+/// Public for the same reason as `Q4K_HEADER_BYTES`: a fused dot needs this field, and the layout rule
+/// must have one owner. The oracle vectors in `q4k_oracle_tests.blood` pin both readers, which is what
+/// makes changing this a loud event rather than a silent divergence between the two paths.
 @inline
 @overflow(wrap)
-priv fn sub_scale(j: u64, block: [u8]) -> u8 {
+pub fn sub_scale(j: u64, block: [u8]) -> u8 {
     if j < 4u64 {
         return block[4u64 + j] & 0x3fu8
     }
@@ -32,7 +39,7 @@ priv fn sub_scale(j: u64, block: [u8]) -> u8 {
 /// Sub-block offset for the `j`-th sub-block, laid out the same way as `sub_scale`.
 @inline
 @overflow(wrap)
-priv fn sub_min(j: u64, block: [u8]) -> u8 {
+pub fn sub_min(j: u64, block: [u8]) -> u8 {
     if j < 4u64 {
         return block[8u64 + j] & 0x3fu8
     }

@@ -1,0 +1,28 @@
+/// `q4kbench`: the M2 gate (b) measurement harness (`namespace q4kbench`).
+///
+/// It measures one question and nothing else: is a fused q4_K dequant-into-dot worth owning, against
+/// dequantizing into `f32` and handing the matrix to the bound vendor math (`blas.cblas`)? The verdict
+/// rule and the shape choice are recorded in `ENGINE-PLAN.md` trail-audit row 16 of the product repo;
+/// the ratio measured here is what applies it.
+///
+/// Nothing in this package is a shipped kernel. The fused loop in `fused.blood` is a prototype whose
+/// only job is to make the ratio a measurement instead of a guess; if the verdict is to specialize,
+/// the loop moves to its owning package and this copy is deleted in the same pass (plan: retired paths
+/// retire with their consumers).
+///
+/// Trust boundary: `blas.cblas` is FFI into a system LP64 CBLAS (OpenBLAS on Linux, Accelerate on
+/// macOS), so this package opts in with `allow_ffi: true`. That opt-in is also what makes the bound
+/// non-optional: the symbols are resolved at link time, so a missing backend fails the build rather
+/// than quietly substituting `blas.Ref`. The control that proves the number we timed came through the
+/// bound (`bench_m2b_ref_gemv_attn_q`) is what catches a silent fallback at the level of the result.
+Package {
+    name: "q4kbench"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "quant" },
+        Dep { name: "blas" },
+        Dep { name: "blas.cblas", allow_ffi: true },
+    ]
+    ffi: Ffi {}
+}

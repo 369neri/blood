@@ -1,0 +1,100 @@
+/// The fused side of the M2 gate (b) ratio: q4_K nibbles straight into an accumulator.
+///
+/// This is the shape of work a decode step actually does - one weight row against one activation row -
+/// done without materializing the row's 256 `f32` weights into a buffer that is read once and thrown
+/// away. The format rules are not re-declared here: the sub-block field extraction and the fp16
+/// widening come from `quant` (the single owner, also the one the M2 gate (a) oracle pins), so a fused
+/// path and the oracle-gated decoder cannot drift into disagreeing about what a block means.
+///
+/// Written for the measurement, not as the shipped kernel: no SIMD, no repack, no threading, so the
+/// ratio it produces is the ratio of the *strategy*, and any specialization decision is taken with
+/// that stated rather than hidden.
+namespace q4kbench
+
+/// Dot of one packed q4_K weight row (`blocks` blocks, `blocks * QK_K` weights) against `x`.
+///
+/// The weight order is the block format's, not the byte order's: within each of the four groups of 64,
+/// the low nibbles of the group's 32 bytes come first and the high nibbles second. The multiply order
+/// per weight is the decoder's (`scale * nibble - min`), so the two sides of the comparison agree to
+/// f32 rounding rather than to an arbitrary tolerance (`ratio_tests.blood` pins how close).
+pub fn dot_q4_k_row(packed: [u8], blocks: u64, x: [f32]) -> f32 {
+    let acc: f32 = 0.0f32
+    for n: u64 in 0..blocks {
+        let at: u64 = n * quant.Q4K_BLOCK_BYTES
+        let b: [u8] = packed[at..at + quant.Q4K_BLOCK_BYTES]
+        let d: f32 = quant.f16_to_f32(std.bytes.load_u16_le(b, 0u64))
+        let dmin: f32 = quant.f16_to_f32(std.bytes.load_u16_le(b, 2u64))
+        let xb: u64 = n * quant.QK_K
+        for g: u64 in 0..4u64 {
+            let qs: u64 = quant.Q4K_HEADER_BYTES + 32u64 * g
+            let scale0: f32 = d * quant.sub_scale(2u64 * g, b).to_f32()
+            let min0: f32 = dmin * quant.sub_min(2u64 * g, b).to_f32()
+            let scale1: f32 = d * quant.sub_scale(2u64 * g + 1u64, b).to_f32()
+            let min1: f32 = dmin * quant.sub_min(2u64 * g + 1u64, b).to_f32()
+            for l: u64 in 0..32u64 {
+                let lo: u8 = b[qs + l] & 0x0fu8
+                acc += (scale0 * lo.to_f32() - min0) * x[xb + 64u64 * g + l]
+            }
+            for l: u64 in 0..32u64 {
+                let hi: u8 = (b[qs + l].to_u32() >> 4u32).to_u8()
+                acc += (scale1 * hi.to_f32() - min1) * x[xb + 64u64 * g + 32u64 + l]
+            }
+        }
+    }
+    return acc
+}
+
+/// Fused decode GEMV over a whole q4_K matrix: `y[i] = row(i) . x` for `i` in `0..rows`.
+pub fn gemv_q4_k(packed: [u8], rows: u64, blocks: u64, x: [f32], mut y: [f32]) {
+    let stride: u64 = blocks * quant.Q4K_BLOCK_BYTES
+    for i: u64 in 0..rows {
+        y[i] = dot_q4_k_row(packed[i * stride..(i + 1u64) * stride], blocks, x)
+    }
+}
+
+/// Number of activation rows a fused batch GEMM walks at once. Eight tokens is arbitrary but fixed:
+/// it is the only place a fused walk can show its second advantage (one nibble walk feeding several
+/// accumulators), and the GEMM number is reported alongside the GEMV verdict, never as the verdict.
+pub const GEMM_BATCH: u64 = 8u64
+
+/// Fused batch GEMM: `out[t][i] = row(i) . xs[t]` for `t` in `0..GEMM_BATCH`, one block walk per row.
+pub fn gemm_q4_k(packed: [u8], rows: u64, blocks: u64, k: u64, xs: [f32], mut out: [f32]) {
+    let stride: u64 = blocks * quant.Q4K_BLOCK_BYTES
+    for i: u64 in 0..rows {
+        let row: [u8] = packed[i * stride..(i + 1u64) * stride]
+        let acc: [f32; 8] = [0.0f32; 8]   // 8 == GEMM_BATCH; array lengths are literals in Blood
+        for n: u64 in 0..blocks {
+            let b: [u8] = row[n * quant.Q4K_BLOCK_BYTES..(n + 1u64) * quant.Q4K_BLOCK_BYTES]
+            let d: f32 = quant.f16_to_f32(std.bytes.load_u16_le(b, 0u64))
+            let dmin: f32 = quant.f16_to_f32(std.bytes.load_u16_le(b, 2u64))
+            let xb: u64 = n * quant.QK_K
+            for g: u64 in 0..4u64 {
+                let qs: u64 = quant.Q4K_HEADER_BYTES + 32u64 * g
+                let scale0: f32 = d * quant.sub_scale(2u64 * g, b).to_f32()
+                let min0: f32 = dmin * quant.sub_min(2u64 * g, b).to_f32()
+                let scale1: f32 = d * quant.sub_scale(2u64 * g + 1u64, b).to_f32()
+                let min1: f32 = dmin * quant.sub_min(2u64 * g + 1u64, b).to_f32()
+                for l: u64 in 0..32u64 {
+                    let w0: f32 = scale0 * (b[qs + l] & 0x0fu8).to_f32() - min0
+                    let j0: u64 = xb + 64u64 * g + l
+                    for t: u64 in 0..GEMM_BATCH {
+                        acc[t] += w0 * xs[t * k + j0]
+                    }
+                }
+                // The low nibbles of the group are accumulated before its high nibbles, in the same
+                // order `dot_q4_k_row` uses, so a GEMM output and the GEMV over the same row are the
+                // same sequence of f32 additions and can be compared exactly.
+                for l: u64 in 0..32u64 {
+                    let w1: f32 = scale1 * (b[qs + l].to_u32() >> 4u32).to_u8().to_f32() - min1
+                    let j1: u64 = xb + 64u64 * g + 32u64 + l
+                    for t: u64 in 0..GEMM_BATCH {
+                        acc[t] += w1 * xs[t * k + j1]
+                    }
+                }
+            }
+        }
+        for t: u64 in 0..GEMM_BATCH {
+            out[t * rows + i] = acc[t]
+        }
+    }
+}

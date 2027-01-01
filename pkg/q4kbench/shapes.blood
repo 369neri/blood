@@ -1,0 +1,100 @@
+/// Real q4_K shapes and deterministic weight-like inputs for the M2 gate (b) ratio.
+///
+/// The shapes are the *tensor table* of a real q4_K artifact read from this owner's model store: the
+/// dims and block counts are the ones a decode step actually pays for. No weight bytes enter this
+/// package and none ever enter the measurement loop - the payload below is synthesized from a fixed
+/// seed, so the ratio is reproducible on any lane that holds the same toolchain image, and no model
+/// bytes are copied, committed, or read at run time.
+namespace q4kbench
+
+/// A real q4_K weight matrix reduced to what a decode GEMV needs: `k` contiguous elements per output
+/// row (`ne[0]`, always a multiple of `QK_K` in these rows) and `rows` outputs (`ne[1]`).
+pub struct Shape {
+    pub k: u64,
+    pub rows: u64,
+}
+
+pub const SHAPE_COUNT: u64 = 4u64
+
+/// The four real rows, in the order the tensor table lists them. The names are the tensor names from
+/// that table and appear in the bench names, so a number can always be traced to a shape.
+pub fn shape_at(i: u64) -> Shape {
+    match i {
+        0 => Shape { k: 2048u64, rows: 512u64 },   // blk.40.attn_k.weight       ne = [2048, 512]
+        1 => Shape { k: 2048u64, rows: 8192u64 },  // blk.40.attn_q.weight       ne = [2048, 8192]
+        2 => Shape { k: 4096u64, rows: 2048u64 },  // blk.40.attn_output.weight  ne = [4096, 2048]
+        _ => Shape { k: 256u64, rows: 8192u64 },   // blk.40.hc_attn_up.weight   ne = [256, 8192]
+    }
+}
+
+/// The tensor name each shape came from, so a printed number is traceable to a row of the table.
+pub fn shape_name(i: u64) -> str {
+    match i {
+        0 => "attn_k"
+        1 => "attn_q"
+        2 => "attn_o"
+        _ => "hc_up"
+    }
+}
+
+/// Whole q4_K blocks in one output row. Every shape above has `k` a multiple of `QK_K` (asserted in
+/// `ratio_tests.blood`), which is what lets the fused loop walk blocks without a tail case.
+pub fn blocks_per_row(k: u64) -> u64 {
+    k / quant.QK_K
+}
+
+/// Packed payload size for a shape.
+pub fn payload_bytes(s: Shape) -> u64 {
+    s.rows * blocks_per_row(s.k) * quant.Q4K_BLOCK_BYTES
+}
+
+pub const SEED_PAYLOAD: u64 = 0x4b56_5000_0000_0001u64
+pub const SEED_ACTIVATION: u64 = 0x4b56_5000_0000_0002u64
+
+/// Deterministic weight-like packed payload: `rows * blocks_per_row` q4_K blocks.
+///
+/// Weight-like means the block is a legal block, not noise: the two fp16 super-block scales are finite
+/// small values around 2^-8 (no NaN, no infinity, no denormal), the twelve scale/min bytes hold 6-bit
+/// fields, and the 128 nibble bytes are uniformly varied so no block is a repeat of another. Repeating
+/// one stamped block instead would put the whole payload in L1 and flatter the fused side.
+///
+/// `@overflow(wrap)` covers the LCG multiplies; nothing else in here is arithmetic that could be
+/// read as a claim.
+@overflow(wrap)
+pub fn make_payload(s: Shape, seed: u64) -> Vec<u8> {
+    let blocks: u64 = s.rows * blocks_per_row(s.k)
+    let out: Vec<u8> = Vec.with_capacity_u8(blocks * quant.Q4K_BLOCK_BYTES)
+    let state: u64 = seed
+    for n: u64 in 0..blocks {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        // d: 2^-8 with one of four mantissa steps; dmin: 2^-9 likewise. Both fp16 bit patterns are
+        // written little-endian, which is how the decoder reads them back.
+        let d_bits: u16 = 0x3800u16 | (((state >> 33u64) & 0x03u64).to_u16() << 8u16)
+        let dm_bits: u16 = 0x3000u16 | (((state >> 41u64) & 0x03u64).to_u16() << 8u16)
+        out.push((d_bits & 0x00ffu16).to_u8())
+        out.push((d_bits >> 8u16).to_u8())
+        out.push((dm_bits & 0x00ffu16).to_u8())
+        out.push((dm_bits >> 8u16).to_u8())
+        for j: u64 in 0..12u64 {
+            state = state * 6364136223846793005u64 + 1442695040888963407u64
+            out.push(((state >> 33u64) & 0x3fu64).to_u8())
+        }
+        for j: u64 in 0..128u64 {
+            state = state * 6364136223846793005u64 + 1442695040888963407u64
+            out.push(((state >> 33u64) & 0xffu64).to_u8())
+        }
+    }
+    return out
+}
+
+/// Deterministic activations in `[-1.0, 1.001]`, the range a post-RMSNorm decode row lives in.
+@overflow(wrap)
+pub fn make_activations(k: u64, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(k)
+    let state: u64 = seed
+    for j: u64 in 0..k {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        out.push(((state >> 40u64) % 2001u64).to_f32() / 1000.0f32 - 1.0f32)
+    }
+    return out
+}

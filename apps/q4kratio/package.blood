@@ -1,0 +1,27 @@
+/// `q4kratio`: the M2 gate (b) measurement runner (`namespace q4kratio`).
+///
+/// It runs both strategies over the same bytes and prints one line per measurement for
+/// `ops/m2b-ratio.sh` in the product repo to turn into a receipt. It is a program rather than a library
+/// benchmark for a reason the toolchain forced: only `main` (or a `test`) may wire a C-backed service,
+/// and a `bench_*` function may not declare `needs` - so `blood bench` cannot host a measurement whose
+/// bound half goes through `blas.cblas`. Here `main` is the wiring root: `blas.cblas.Sys` + `Live`
+/// outside, `blas.Ref` swapped in lexically for the control.
+///
+/// Method, stated so it can be argued with: one call per sample, sides interleaved round by round,
+/// warmup excluded, median and minimum reported (never a mean, which one allocator hiccup can carry),
+/// and the fused result fed into a sink so the timing cannot be a measurement of dead-code elimination.
+/// Thread count is pinned by the driver, which is also where the refusal to run at the wrong commit
+/// lives; this program's refusals are about its own inputs.
+Package {
+    name: "q4kratio"
+    src: "."
+    entry: "q4kratio.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "q4kbench" },
+        Dep { name: "quant" },
+        Dep { name: "blas" },
+        Dep { name: "blas.cblas", allow_ffi: true },
+    ]
+    ffi: Ffi {}
+}

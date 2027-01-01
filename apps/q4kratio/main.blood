@@ -1,0 +1,168 @@
+namespace q4kratio
+
+/// Samples per side per shape. Nine is enough for a median and a minimum to disagree informatively
+/// without turning a lane session into a benchmark suite; the driver may raise it with `ROUNDS`.
+const ROUNDS: u64 = 9u64
+
+priv struct Numbers {
+    pub med: u64,
+    pub min: u64,
+}
+
+priv struct Gemv {
+    pub fused: Numbers,
+    pub bound: Numbers,
+}
+
+priv struct Extras {
+    pub dequant: Numbers,
+    pub bound_full: Numbers,
+    pub via_ref: Numbers,
+    pub gemm_fused: Numbers,
+    pub gemm_bound: Numbers,
+}
+
+priv fn summarize(mut samples: Vec<u64>) -> Numbers {
+    samples.sort()
+    return Numbers { med: samples[samples.len() / 2u64], min: samples[0u64] }
+}
+
+/// One fused GEMV, timed. The result is folded into `sink` so the call cannot be optimized away and
+/// the sample cannot be a measurement of nothing.
+priv fn once_fused(s: q4kbench.Shape, packed: Vec<u8>, x: [f32], mut y: [f32], mut sink: u64) -> u64 {
+    let t0: u64 = std.perf.now_ns()
+    q4kbench.gemv_q4_k(packed, s.rows, q4kbench.blocks_per_row(s.k), x, mut y)
+    let t1: u64 = std.perf.now_ns()
+    sink = sink.wrapping_add(y[0u64].to_bits().to_u64())
+    return t1 - t0
+}
+
+/// One GEMV through the wired `blas.Blas`, timed. Same call site answers the bound and the control.
+priv fn once_bound(s: q4kbench.Shape, mat: [f32], x: [f32], mut y: [f32], mut sink: u64) -> u64 needs { blas.Blas } fails { blas.Error } {
+    let t0: u64 = std.perf.now_ns()
+    q4kbench.gemv_bound(s, mat, x, mut y)?
+    let t1: u64 = std.perf.now_ns()
+    sink = sink.wrapping_add(y[0u64].to_bits().to_u64())
+    return t1 - t0
+}
+
+priv fn run_gemv(idx: u64, mut sink: u64) -> Gemv needs { blas.Blas } fails { blas.Error, quant.RowRefusal } {
+    let s: q4kbench.Shape = q4kbench.shape_at(idx)
+    let packed: Vec<u8> = q4kbench.make_payload(s, q4kbench.SEED_PAYLOAD)
+    let x: Vec<f32> = q4kbench.make_activations(s.k, q4kbench.SEED_ACTIVATION)
+    let mat: Vec<f32> = q4kbench.dequant_matrix(packed, s.k * s.rows)?
+    let y: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    // Warmup: allocator state and the first touch of the payload are not part of either strategy.
+    for w: u64 in 0..2u64 {
+        once_fused(s, packed, x, mut y, mut sink)
+        once_bound(s, mat, x, mut y, mut sink)?
+    }
+    let fused: Vec<u64> = Vec.with_capacity<u64>(ROUNDS)
+    let bound: Vec<u64> = Vec.with_capacity<u64>(ROUNDS)
+    for r: u64 in 0..ROUNDS {
+        fused.push(once_fused(s, packed, x, mut y, mut sink))
+        bound.push(once_bound(s, mat, x, mut y, mut sink)?)
+    }
+    return Gemv { fused: summarize(mut fused), bound: summarize(mut bound) }
+}
+
+/// The extra measurements, reported alongside the verdict: what the dequant pass costs by itself, the
+/// whole bound strategy with the dequant inside the span, the same GEMV answered by `blas.Ref` (the
+/// control that shows the bound really ran), and the batch GEMM pair.
+priv fn run_extras(idx: u64, mut sink: u64) -> Extras needs { blas.Blas } fails { blas.Error, quant.RowRefusal } {
+    let s: q4kbench.Shape = q4kbench.shape_at(idx)
+    let packed: Vec<u8> = q4kbench.make_payload(s, q4kbench.SEED_PAYLOAD)
+    let x: Vec<f32> = q4kbench.make_activations(s.k, q4kbench.SEED_ACTIVATION)
+    let mat: Vec<f32> = q4kbench.dequant_matrix(packed, s.k * s.rows)?
+    let y: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+
+    let dequant: Vec<u64> = Vec.new<u64>()
+    for r: u64 in 0..ROUNDS {
+        let t0: u64 = std.perf.now_ns()
+        let w: Vec<f32> = q4kbench.dequant_matrix(packed, s.k * s.rows)?
+        let t1: u64 = std.perf.now_ns()
+        sink = sink.wrapping_add(w[0u64].to_bits().to_u64())
+        dequant.push(t1 - t0)
+    }
+
+    let full: Vec<u64> = Vec.new<u64>()
+    for r: u64 in 0..ROUNDS {
+        let t0: u64 = std.perf.now_ns()
+        q4kbench.gemv_bound_full(s, packed, x, mut y)?
+        let t1: u64 = std.perf.now_ns()
+        sink = sink.wrapping_add(y[0u64].to_bits().to_u64())
+        full.push(t1 - t0)
+    }
+
+    let via_ref: Vec<u64> = Vec.new<u64>()
+    provide { blas.Ref } {
+        for r: u64 in 0..ROUNDS {
+            via_ref.push(once_bound(s, mat, x, mut y, mut sink)?)
+        }
+    }
+
+    let xs: Vec<f32> = q4kbench.make_activations(q4kbench.GEMM_BATCH * s.k, q4kbench.SEED_ACTIVATION)
+    let c: Vec<f32> = Vec.filled<f32>(q4kbench.GEMM_BATCH * s.rows, 0.0f32)
+    let gemm_fused: Vec<u64> = Vec.new<u64>()
+    let gemm_bound: Vec<u64> = Vec.new<u64>()
+    for r: u64 in 0..ROUNDS {
+        let t0: u64 = std.perf.now_ns()
+        q4kbench.gemm_q4_k(packed, s.rows, q4kbench.blocks_per_row(s.k), s.k, xs, mut c)
+        let t1: u64 = std.perf.now_ns()
+        sink = sink.wrapping_add(c[0u64].to_bits().to_u64())
+        gemm_fused.push(t1 - t0)
+        let t2: u64 = std.perf.now_ns()
+        q4kbench.gemm_bound(s, mat, xs, mut c)?
+        let t3: u64 = std.perf.now_ns()
+        sink = sink.wrapping_add(c[0u64].to_bits().to_u64())
+        gemm_bound.push(t3 - t2)
+    }
+
+    return Extras {
+        dequant: summarize(mut dequant),
+        bound_full: summarize(mut full),
+        via_ref: summarize(mut via_ref),
+        gemm_fused: summarize(mut gemm_fused),
+        gemm_bound: summarize(mut gemm_bound),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, blas.cblas.Sys, blas.cblas.Live } {
+        let sink: u64 = 0u64
+        let failed: bool = false
+        for idx: u64 in 0..q4kbench.SHAPE_COUNT {
+            let name: str = q4kbench.shape_name(idx)
+            let s: q4kbench.Shape = q4kbench.shape_at(idx)
+            let outcome: std.Result<Gemv, ()> = try { .Ok(run_gemv(idx, mut sink)?) } catch { _ => .Err(()) }
+            match outcome {
+                .Ok(g) => {
+                    let macs: u64 = s.k * s.rows
+                    std.sys.Stdio.eprintln("gemv shape=${name} k=${s.k} rows=${s.rows} macs=${macs} fused_med_ns=${g.fused.med} fused_min_ns=${g.fused.min} bound_med_ns=${g.bound.med} bound_min_ns=${g.bound.min}")
+                },
+                .Err(_) => {
+                    failed = true
+                    std.sys.Stdio.eprintln("REFUSE: measurement failed at shape=${name} (service call or payload)")
+                },
+            }
+            if idx == 1u64 {
+                let ex_outcome: std.Result<Extras, ()> = try { .Ok(run_extras(idx, mut sink)?) } catch { _ => .Err(()) }
+                match ex_outcome {
+                    .Ok(e) => {
+                        std.sys.Stdio.eprintln("extra kind=dequant_only shape=${name} med_ns=${e.dequant.med} min_ns=${e.dequant.min}")
+                        std.sys.Stdio.eprintln("extra kind=bound_full shape=${name} med_ns=${e.bound_full.med} min_ns=${e.bound_full.min}")
+                        std.sys.Stdio.eprintln("extra kind=ref_control shape=${name} med_ns=${e.via_ref.med} min_ns=${e.via_ref.min}")
+                        std.sys.Stdio.eprintln("extra kind=gemm_fused shape=${name} med_ns=${e.gemm_fused.med} min_ns=${e.gemm_fused.min}")
+                        std.sys.Stdio.eprintln("extra kind=gemm_bound shape=${name} med_ns=${e.gemm_bound.med} min_ns=${e.gemm_bound.min}")
+                    },
+                    .Err(_) => {
+                        failed = true
+                        std.sys.Stdio.eprintln("REFUSE: extras failed at shape=${name}")
+                    },
+                }
+            }
+        }
+        sink.black_box()
+        return if failed { 1u8 } else { 0u8 }
+    }
+}

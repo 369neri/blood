@@ -1,0 +1,120 @@
+/// Correctness gates for the ratio harness. Speed is meaningless between two programs unless they
+/// compute the same thing, so these run before any number in the receipt is worth reading.
+///
+/// `fused.blood` walks nibbles itself and `quant.dequant_q4_K` materializes the row; the format rules
+/// have one owner (`quant`), so the agreement below is about the *walk* - weight order, block
+/// boundaries, the tail clamp - and it is shown to fail by a one-byte negative control, which is what
+/// stops the agreement being an accident of a payload that never exercised it.
+namespace q4kbench
+
+priv fn close_enough(got: f32, want: f32, tol: f32) -> bool {
+    (got - want).abs() <= tol
+}
+
+test "shapes are whole q4_K rows" {
+    for i: u64 in 0..SHAPE_COUNT {
+        let s: Shape = shape_at(i)
+        assert s.k % quant.QK_K == 0u64
+        assert blocks_per_row(s.k) * quant.QK_K == s.k
+        assert payload_bytes(s) == s.rows * blocks_per_row(s.k) * quant.Q4K_BLOCK_BYTES
+    }
+}
+
+test "payload is whole legal blocks with finite scales" {
+    let s: Shape = shape_at(0u64)
+    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    assert packed.len() == payload_bytes(s)
+    for n: u64 in 0..(s.rows * blocks_per_row(s.k)) {
+        let b: [u8] = packed[n * quant.Q4K_BLOCK_BYTES..(n + 1u64) * quant.Q4K_BLOCK_BYTES]
+        let d: f32 = quant.f16_to_f32(std.bytes.load_u16_le(b, 0u64))
+        let dmin: f32 = quant.f16_to_f32(std.bytes.load_u16_le(b, 2u64))
+        assert std.f32.is_finite(d) && std.f32.is_finite(dmin)
+    }
+}
+
+test "payload varies across blocks - a repeated-block payload would flatter the fused side" {
+    let s: Shape = shape_at(0u64)
+    let a: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    let b: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    assert a.len() == b.len()
+    for i: u64 in 0..a.len() {
+        assert a[i] == b[i]
+    }
+    // Block 0 and block 1 must not be the same block.
+    let differ: bool = false
+    for i: u64 in 0..quant.Q4K_BLOCK_BYTES {
+        if a[i] != a[quant.Q4K_BLOCK_BYTES + i] {
+            differ = true
+        }
+    }
+    assert differ
+}
+
+test "fused dot agrees with the oracle-gated decoder row for row" {
+    let s: Shape = shape_at(0u64)
+    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    let x: Vec<f32> = make_activations(s.k, SEED_ACTIVATION)
+    let weights: Vec<f32> = match quant.decode_row(quant.GGML_TYPE_Q4_K, packed, s.k * s.rows) {
+        .Ok { weights: w } => w,
+        .Refused { why: r } => {
+            assert false
+            Vec.new<f32>()
+        }
+    }
+    assert weights.len() == s.k * s.rows
+    let bpr: u64 = blocks_per_row(s.k)
+    for i: u64 in 0..s.rows {
+        let at: u64 = i * bpr * quant.Q4K_BLOCK_BYTES
+        // The decoder's row order is weight order, so the matrix's i-th row is weights[i*k .. (i+1)*k].
+        let base: u64 = i * s.k
+        let acc: f32 = 0.0f32
+        for j: u64 in 0..s.k {
+            acc += weights[base + j] * x[j]
+        }
+        let got: f32 = dot_q4_k_row(packed[at..at + bpr * quant.Q4K_BLOCK_BYTES], bpr, x)
+        // f32 accumulation in a different order: the agreement is at f32 rounding of a 2048-term dot.
+        assert close_enough(got, acc, 1.0e-3f32)
+    }
+}
+
+test "fused GEMV writes every output and matches the row dots" {
+    let s: Shape = shape_at(2u64)
+    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    let x: Vec<f32> = make_activations(s.k, SEED_ACTIVATION)
+    let y: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    gemv_q4_k(packed, s.rows, blocks_per_row(s.k), x, mut y)
+    for i: u64 in 0..s.rows {
+        let at: u64 = i * blocks_per_row(s.k) * quant.Q4K_BLOCK_BYTES
+        let want: f32 = dot_q4_k_row(packed[at..at + blocks_per_row(s.k) * quant.Q4K_BLOCK_BYTES], blocks_per_row(s.k), x)
+        assert y[i] == want
+    }
+}
+
+test "NEGATIVE CONTROL: one packed byte flipped moves the fused answer" {
+    let s: Shape = shape_at(0u64)
+    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    let x: Vec<f32> = make_activations(s.k, SEED_ACTIVATION)
+    let bpr: u64 = blocks_per_row(s.k)
+    let want: f32 = dot_q4_k_row(packed[0..bpr * quant.Q4K_BLOCK_BYTES], bpr, x)
+    // Flip one nibble byte and re-read the same row. The payload is this test's own copy, so nothing
+    // else can observe the edit.
+    let at: u64 = quant.Q4K_HEADER_BYTES
+    packed[at] = packed[at] ^ 0x01u8
+    let got: f32 = dot_q4_k_row(packed[0..bpr * quant.Q4K_BLOCK_BYTES], bpr, x)
+    assert got != want
+}
+
+test "fused batch GEMM agrees with GEMV over the same rows" {
+    let s: Shape = shape_at(0u64)
+    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    let xs: Vec<f32> = make_activations(GEMM_BATCH * s.k, SEED_ACTIVATION)
+    let out: Vec<f32> = Vec.filled<f32>(GEMM_BATCH * s.rows, 0.0f32)
+    gemm_q4_k(packed, s.rows, blocks_per_row(s.k), s.k, xs, mut out)
+    let y: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    for t: u64 in 0..GEMM_BATCH {
+        gemv_q4_k(packed, s.rows, blocks_per_row(s.k), xs[t * s.k..(t + 1u64) * s.k], mut y)
+        for i: u64 in 0..s.rows {
+            assert y[i] == out[t * s.rows + i]
+        }
+    }
+}

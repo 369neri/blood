@@ -1,0 +1,48 @@
+/// The bound side of the M2 gate (b) ratio, as a kit the runner wires.
+///
+/// These calls ask for `blas.Blas` rather than naming a provider, which is what keeps the comparison
+/// honest in code: the runner decides whether the service is answered by `blas.cblas.Live` (the bound
+/// vendor math) or by `blas.Ref` (pure Blood), and the same call site produces both numbers. A control
+/// that cannot be swapped is not a control.
+///
+/// The toolchain's own bench harness cannot host this measurement: a `bench_*` function may not declare
+/// `needs`, and only a `main` or a `test` body may wire a C-backed service. So the ratio is a program
+/// (`apps/q4kratio`), timed with `std.perf.now_ns()` in interleaved rounds, and `q4kbench` stays the
+/// place that owns the shapes, the payload and both sides of the work.
+namespace q4kbench
+
+/// The bound strategy's input: the whole matrix as `f32`, produced by the oracle-gated decoder.
+///
+/// A refusal is returned, not swallowed: a payload the row bridge will not serve means the measurement
+/// has no input, which is a named failure and never a zero-length matrix.
+pub fn dequant_matrix(packed: Vec<u8>, elements: u64) -> Vec<f32> fails { quant.RowRefusal } {
+    match quant.decode_row(quant.GGML_TYPE_Q4_K, packed, elements) {
+        .Ok { weights: w } => w,
+        .Refused { why: r } => fail r,
+    }
+}
+
+/// One decode GEMV through whichever `blas.Blas` the caller wired: `y = op(a) * x`.
+///
+/// `a` is row-major `rows x k` with `lda = k`, which is exactly the layout a q4_K tensor's rows have,
+/// so the bound path needs no repack and the fused path walks the same bytes.
+pub fn gemv_bound(s: Shape, mat: [f32], x: [f32], mut y: [f32]) needs { blas.Blas } fails { blas.Error } {
+    blas.Blas.sgemv(.NoTrans, s.rows, s.k, 1.0f32, mat, s.k, x, 1u64, 0.0f32, mut y, 1u64)?
+}
+
+/// The strategy adopted at plan decision 1, costed as it is actually used by a decode step: the `f32`
+/// matrix is rebuilt inside the measured span (a decoder cannot keep every weight resident as `f32`),
+/// then handed to the bound. Reported separately from `gemv_bound`, which is the vendor math alone.
+pub fn gemv_bound_full(s: Shape, packed: Vec<u8>, x: [f32], mut y: [f32]) needs { blas.Blas } fails { blas.Error, quant.RowRefusal } {
+    let mat: Vec<f32> = dequant_matrix(packed, s.k * s.rows)?
+    blas.Blas.sgemv(.NoTrans, s.rows, s.k, 1.0f32, mat, s.k, x, 1u64, 0.0f32, mut y, 1u64)?
+}
+
+/// Batch GEMM through the wired service: `c = xs * mat^T` for `GEMM_BATCH` activation rows.
+/// Reported alongside the GEMV verdict, never as the verdict.
+pub fn gemm_bound(s: Shape, mat: [f32], xs: [f32], mut c: [f32]) needs { blas.Blas } fails { blas.Error } {
+    blas.Blas.sgemm(
+        .NoTrans, .Trans, GEMM_BATCH, s.rows, s.k,
+        1.0f32, xs, s.k, mat, s.k, 0.0f32, mut c, s.rows,
+    )?
+}
