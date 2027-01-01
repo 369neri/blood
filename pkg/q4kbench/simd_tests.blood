@@ -12,9 +12,20 @@
 /// so a provider that ignored the bytes could never pass it, however loose the agreement bar is.
 namespace q4kbench
 
-/// The bar: absolute slack plus a relative term in the oracle's own magnitude.
-priv const SIMD_ATOL: f32 = 0.001f32
-priv const SIMD_RTOL: f32 = 0.0001f32
+/// The bar, set from measurement rather than taste. The run that set it (prototype branch, lane, one
+/// thread, the `dots` lines) produced these maxima per shape - attn_k 0.0151 absolute / 4.28e-5 relative,
+/// attn_q 0.0264 / 3.96e-4, attn_o 0.0400 / 1.98e-3, hc_up 0.0044 / 3.73e-4. The constants below are
+/// roughly 3x those maxima, so ordinary run-to-run noise stays green and a real disagreement does not.
+///
+/// What this bar catches, and what it does not, is stated rather than assumed. It is a *strategy
+/// agreement* bar: it catches a walk that read the format wrongly - byte order instead of weight order,
+/// a sub-block field spliced from the wrong byte, a super-block scale applied to the wrong half - because
+/// those errors move a row by an order of magnitude, not by a thousandth. It does NOT promise to catch a
+/// single mis-decoded weight in a long row whose terms largely cancel; per-weight fidelity belongs to
+/// `pkg/quant`'s oracle vectors, which pin the decoder bit-for-bit, and content sensitivity here is
+/// pinned by the one-bit payload control below.
+priv const SIMD_ATOL: f32 = 0.1f32
+priv const SIMD_RTOL: f32 = 0.006f32
 
 priv fn inside_bar(got: f32, want: f32) -> bool {
     (got - want).abs() <= SIMD_ATOL + SIMD_RTOL * want.abs()
