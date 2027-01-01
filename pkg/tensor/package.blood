@@ -1,0 +1,35 @@
+/// `tensor`: the storage a graph runs on — one budget, named slots, and the extent rules that answer
+/// "does this model fit on this device?" **before** a single weight byte is read.
+///
+/// Where this sits. `pkg/seam` turns a row index into decoded weights; `pkg/greedy` turns a row of
+/// logits into one id. Between them the plan's action 5 names the executor — arena, op dispatch,
+/// qwen2 wiring. This is the arena half of that, and it is a package of its own because the question
+/// it answers is not an arithmetic question: *how many numbers is this tensor, and do we have room for
+/// it here*. The dense id table it needs is already owned by `std.arena` (`Arena<Id, T>` plus the
+/// `Ordinal` derive), so this package does not re-implement one — it puts a typed slot id, a shape
+/// and a capacity budget underneath it and owns only the refusals a generic table cannot express.
+///
+/// Why the refusals matter. A workspace that grows on demand turns "this artifact does not fit this
+/// box" into an allocation failure inside a multiply, several layers deep, with the artifact's name
+/// long lost. A workspace that pads or truncates a row to the slot it was handed produces a tensor of
+/// the right length holding the wrong numbers — the same silent failure `pkg/seam` names for a wrong
+/// offset, one level up. So every shape and fit question here answers with a refusal that carries the
+/// numbers the caller needs (what it wanted, what is left, what was expected, what arrived).
+///
+/// What is deliberately **not** here.
+///   * **Weights do not live in the pool.** The shipping kernel walks packed rows (plan row 19); the
+///     pool holds activations and, later, the KV cache. A slot for a weight tensor would be the second
+///     copy the flavor line exists to refuse.
+///   * **No free-per-slot.** Slots are retired in bulk (`retire`), which is the lifetime a decode loop
+///     actually has — one layer at a time, all of it dead at the next token. Per-slot free would be a
+///     policy nothing calls yet, and a use-after-free is a correctness bug the executor would pay for.
+///   * **No zero-copy slot view yet.** `row_of` copies out and `store` copies in. That is a measured
+///     cost, not a claim of efficiency; the view form (`view [f32]` tied to the workspace) is a named
+///     open API question in `ENGINE-PLAN.md` action 5, not a decision.
+///   * **No op, no layout, no repack.** Row 21's deferred nibble-widening decision belongs to a
+///     consumer that exists; `extent` is the number that decision will have to respect.
+Package {
+    name: "tensor"
+    src: "."
+    caps: []
+}

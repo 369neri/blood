@@ -1,0 +1,349 @@
+/// The workspace, pinned on the decisions that decide whether a model runs or misruns.
+///
+/// What is under test is not "does a vector hold numbers" — it does, trivially. Every case here aims at
+/// the shape and budget questions whose forgiving answer is a **plausible model**: a zero dimension
+/// that gives an extent of 0 (so every downstream shape check passes vacuously), a dims product that
+/// wraps into a small allocation, a row silently padded or truncated to the slot it was handed, two
+/// slots that overlap because the offset arithmetic drifted, and a handle that survives a `retire` and
+/// reads the previous token's activations. Each of those produces numbers, not an error, which is why
+/// they are refusals here and why each owns a case that reddens when the rule is deleted.
+///
+/// Expected extents, wanted/remaining and expected/got figures are stamped here by hand from the
+/// declared shapes; nothing in this file recomputes them with a second copy of the arena's arithmetic.
+/// A second owner of the same multiplication agreeing with the first would prove only that both were
+/// written the same way.
+///
+/// Each numbered decision owns a case that reddens when it is broken, which is what
+/// `ops/guard-sweep.sh` plus `ops/tensor-guard-sweep.py` in the product repo check: a refusal rule no
+/// case can break is a comment, not a gate (measured 2027-01-01, when six model-card guards were
+/// deleted on the build lane with `pkg/decode` still reporting a green suite).
+namespace tensor
+
+priv const CAP: u64 = 262144u64
+
+/// Allocates or fails the case naming the workspace's own reason. `Option` rather than a filler id:
+/// a refusal must end the case, not hand back slot 0, which is a real slot in every workspace.
+priv fn alloc_ok(label: str, mut w: Workspace, name: str, dims: [u64; 4], n_dims: u64) -> Option<SlotId> needs { std.test.Asserts } {
+    match alloc(mut w, name, dims, n_dims) {
+        .Ok { slot } => .Some(slot),
+        .BadDims { name: got, n_dims: r, why } => {
+            std.r#test.fail_msg("${label}: expected room for ${got} (rank ${r}), got ${std.text.show(why)}")
+            .None
+        }
+        .NoRoom { name: got, wanted: want, remaining: left } => {
+            std.r#test.fail_msg("${label}: expected room for ${got}: wanted ${want}, only ${left} left")
+            .None
+        }
+    }
+}
+
+/// The live tensor behind a handle, or a failed case.
+priv fn live_ok(label: str, w: Workspace, id: SlotId) -> Option<Tensor> needs { std.test.Asserts } {
+    match slot_of(w, id) {
+        .Ok { tensor } => .Some(tensor),
+        .Retired { index } => {
+            std.r#test.fail_msg("${label}: slot ${index} is not live")
+            .None
+        }
+    }
+}
+
+/// Reads a slot back and compares it bit-for-bit, never by `==`: a NaN that differs from itself must
+/// not make a lost sign bit look like a pass, and the pool is allowed to hold any f32 pattern.
+/// A fresh slot must read as zeros wherever it landed in the pool, so the expectation is a property,
+/// not a 64-element literal: no element may hold a pattern other than zero.
+priv fn row_all_zero(label: str, w: Workspace, id: SlotId) -> () needs { std.test.Asserts } {
+    match row_of(w, id) {
+        .Ok { values } => {
+            for i: u64 in 0u64..values.len() {
+                if std.f32.to_bits(values[i]) != std.f32.to_bits(0.0f32) {
+                    std.r#test.fail_msg("${label}: a fresh slot holds ${values[i]} at element ${i}")
+                }
+            }
+        },
+        .Retired { index } => {
+            std.r#test.fail_msg("${label}: slot ${index} is not live, so there is no row to read")
+        },
+    }
+}
+
+priv fn row_bits(label: str, w: Workspace, id: SlotId, want: [f32]) -> () needs { std.test.Asserts } {
+    match row_of(w, id) {
+        .Ok { values } => {
+            if values.len() != want.len() {
+                std.r#test.fail_msg("${label}: slot holds ${values.len()} elements, expected ${want.len()}")
+                return
+            }
+            for i: u64 in 0u64..want.len() {
+                if std.f32.to_bits(values[i]) != std.f32.to_bits(want[i]) {
+                    std.r#test.fail_msg("${label}: element ${i} holds ${values[i]}, expected ${want[i]}")
+                }
+            }
+        },
+        .Retired { index } => {
+            std.r#test.fail_msg("${label}: slot ${index} is not live, so there is no row to read")
+        },
+    }
+}
+
+test "the extent of a slot is the product of its declared dims" {
+    let w: Workspace = with_capacity(CAP)
+    let q: [u64; 4] = [256u64, 256u64, 1u64, 1u64]
+    let .Some(a) = alloc_ok("q", mut w, "blk.0.attn_q.weight", q, 2u64) else { return }
+    match live_ok("q extent", w, a) {
+        .Some(t) => {
+            assert t.extent == 65536u64
+            assert t.base == 0u64
+        },
+        .None => { return },
+    }
+    // A rank-1 slot (a norm's scale vector) is one row of `dims[0]`.
+    let norm: [u64; 4] = [256u64, 1u64, 1u64, 1u64]
+    let .Some(b) = alloc_ok("norm", mut w, "output_norm.weight", norm, 1u64) else { return }
+    match live_ok("norm extent", w, b) {
+        .Some(t) => {
+            assert t.extent == 256u64
+            // The second slot starts where the first ends, not at its own length from 0.
+            assert t.base == 65536u64
+        },
+        .None => { return },
+    }
+    assert w.used() == 65792u64
+}
+
+test "a rank outside 1..4 refuses: a zero-rank tensor is not a tensor of one element" {
+    let w: Workspace = with_capacity(CAP)
+    let d: [u64; 4] = [8u64, 8u64, 1u64, 1u64]
+    // n_dims 0 is the shape a table row with no dimensions declares. Answering "extent 1" would give
+    // the caller a slot that passes every later shape check while holding nothing the model asked for.
+    match alloc(mut w, "rank.zero", d, 0u64) {
+        .BadDims { why, n_dims: r, .. } => {
+            assert why == .BadRank
+            assert r == 0u64
+        },
+        .Ok { slot } => { std.r#test.fail_msg("rank 0 was given a slot") },
+        _ => { std.r#test.fail_msg("rank 0 answered something other than a bad-shape refusal") },
+    }
+    // A ggml tensor carries at most 4 dims; a rank above that is a table read wrong, not a bigger tensor.
+    match alloc(mut w, "rank.five", d, 5u64) {
+        .BadDims { why, n_dims: r, .. } => {
+            assert why == .BadRank
+            assert r == 5u64
+        },
+        .Ok { slot } => { std.r#test.fail_msg("rank 5 was given a slot") },
+        _ => { std.r#test.fail_msg("rank 5 answered something other than a bad-shape refusal") },
+    }
+    assert w.alive() == 0u64
+}
+
+test "a zero dimension refuses: an extent of 0 makes every later shape check vacuously true" {
+    let w: Workspace = with_capacity(CAP)
+    let zero_first: [u64; 4] = [0u64, 8u64, 1u64, 1u64]
+    let zero_last: [u64; 4] = [8u64, 0u64, 1u64, 1u64]
+    match alloc(mut w, "zero.first", zero_first, 2u64) {
+        .BadDims { why, .. } => { assert why == .EmptyExtent },
+        .Ok { slot } => { std.r#test.fail_msg("a zero dim was given a slot") },
+        _ => { std.r#test.fail_msg("a zero dim answered something other than a bad-shape refusal") },
+    }
+    match alloc(mut w, "zero.tail", zero_last, 2u64) {
+        .BadDims { why, .. } => { assert why == .EmptyExtent },
+        .Ok { slot } => { std.r#test.fail_msg("a zero trailing dim was given a slot") },
+        _ => { std.r#test.fail_msg("a zero trailing dim answered something other than a bad-shape refusal") },
+    }
+    // A refusal takes no room: a failed allocation that still moved the cursor would leak capacity.
+    assert w.used() == 0u64
+    assert w.alive() == 0u64
+}
+
+test "a dims product that would wrap refuses instead of wrapping" {
+    // 2^40 x 2^30 is 2^70. A wrapping product would come back as 0 (or a small number), which is a
+    // legal extent for `NoRoom` and would hand the caller a slot far smaller than the tensor it asked
+    // for. The arithmetic is guarded before the budget is consulted, so the refusal names the shape.
+    let w: Workspace = with_capacity(CAP)
+    let wrap: [u64; 4] = [1099511627776u64, 1073741824u64, 1u64, 1u64]
+    match alloc(mut w, "wrap", wrap, 2u64) {
+        .BadDims { why, .. } => { assert why == .DimsOverflow },
+        .NoRoom { wanted, .. } => { std.r#test.fail_msg("a wrapping product reached the budget as ${wanted}") },
+        .Ok { slot } => { std.r#test.fail_msg("a wrapping product was given a slot") },
+    }
+    assert w.used() == 0u64
+}
+
+test "a well-formed shape that does not fit refuses with the numbers the caller acts on" {
+    // 2^40 elements is arithmetically legal and simply does not fit 4096. `wanted` and `remaining` are
+    // the two numbers that decide the operator's next move (shorter context, smaller flavor, bigger box),
+    // so they are carried, not left to a message.
+    let w: Workspace = with_capacity(CAP)
+    let big: [u64; 4] = [1024u64, 1024u64, 1u64, 1u64]
+    match alloc(mut w, "token_embd.weight", big, 2u64) {
+        .NoRoom { wanted, remaining, .. } => {
+            assert wanted == 1048576u64
+            assert remaining == CAP
+        },
+        .BadDims { why, .. } => { std.r#test.fail_msg("a legal 1024x1024 shape was called bad: ${std.text.show(why)}") },
+        .Ok { slot } => { std.r#test.fail_msg("a 1048576-element slot was granted in a 4096 budget") },
+    }
+    assert w.used() == 0u64
+}
+
+test "the budget is a ceiling, not a hint: the last element in refuses" {
+    let w: Workspace = with_capacity(64u64)
+    let row: [u64; 4] = [64u64, 1u64, 1u64, 1u64]
+    // Exactly the capacity is granted - the ceiling is inclusive.
+    let .Some(a) = alloc_ok("fill", mut w, "fill.exact", row, 1u64) else { return }
+    assert w.used() == 64u64
+    assert w.free() == 0u64
+    // One more element than remains, and one more than the ceiling in total, both refuse.
+    match alloc(mut w, "fill.one.more", row, 1u64) {
+        .NoRoom { wanted, remaining, .. } => {
+            assert wanted == 64u64
+            assert remaining == 0u64
+        },
+        _ => { std.r#test.fail_msg("an over-budget allocation did not report NoRoom") },
+    }
+    let one: [u64; 4] = [1u64, 1u64, 1u64, 1u64]
+    match alloc(mut w, "fill.single", one, 1u64) {
+        .NoRoom { wanted, remaining, .. } => {
+            assert wanted == 1u64
+            assert remaining == 0u64
+        },
+        _ => { std.r#test.fail_msg("one element past the ceiling was granted") },
+    }
+    // A refusal never moved the cursor and never grew the pool.
+    assert w.used() == 64u64
+    assert w.alive() == 1u64
+    row_all_zero("ceiling intact", w, a)
+}
+
+test "a store whose length is not what the slot declares refuses and changes nothing" {
+    // The forgiving version copies what fits and leaves the rest as it was, which returns a tensor of
+    // the right length holding a mix of two rows. The refusal must leave the slot exactly as it was.
+    let w: Workspace = with_capacity(CAP)
+    let shape: [u64; 4] = [8u64, 2u64, 1u64, 1u64]
+    let .Some(a) = alloc_ok("store", mut w, "blk.0.attn_k.weight", shape, 2u64) else { return }
+    let good: [f32] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, -1.0f32, -2.0f32, -3.0f32, -4.0f32, -5.0f32, -6.0f32, -7.0f32, -8.0f32]
+    match store(mut w, a, good) {
+        .Ok { written } => { assert written == 16u64 },
+        _ => { std.r#test.fail_msg("a store of the extent the slot declares was refused") },
+    }
+    let short: [f32] = [9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32]
+    match store(mut w, a, short) {
+        .WrongExtent { expected, got, .. } => {
+            assert expected == 16u64
+            assert got == 15u64
+        },
+        .Ok { written } => { std.r#test.fail_msg("a 15-element store was accepted into a 16-element slot (${written} written)") },
+        _ => { std.r#test.fail_msg("a short store did not report WrongExtent") },
+    }
+    let long: [f32] = [7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32, 7.0f32]
+    match store(mut w, a, long) {
+        .WrongExtent { expected, got, .. } => {
+            assert expected == 16u64
+            assert got == 17u64
+        },
+        .Ok { written } => { std.r#test.fail_msg("a 17-element store was accepted into a 16-element slot (${written} written)") },
+        _ => { std.r#test.fail_msg("a long store did not report WrongExtent") },
+    }
+    // Both refusals left the accepted row intact - not the short prefix, not the long prefix.
+    row_bits("unchanged by refusals", w, a, good)
+}
+
+test "neighbouring slots hold distinct memory: a write to one does not move the other" {
+    let w: Workspace = with_capacity(CAP)
+    let row: [u64; 4] = [4u64, 1u64, 1u64, 1u64]
+    let .Some(a) = alloc_ok("a", mut w, "slot.a", row, 1u64) else { return }
+    let .Some(b) = alloc_ok("b", mut w, "slot.b", row, 1u64) else { return }
+    match store(mut w, a, [1.0f32, 1.0f32, 1.0f32, 1.0f32]) {
+        .Ok { .. } => {},
+        _ => { std.r#test.fail_msg("slot a refused its own extent") },
+    }
+    match store(mut w, b, [2.0f32, 2.0f32, 2.0f32, 2.0f32]) {
+        .Ok { .. } => {},
+        _ => { std.r#test.fail_msg("slot b refused its own extent") },
+    }
+    row_bits("a", w, a, [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    row_bits("b", w, b, [2.0f32, 2.0f32, 2.0f32, 2.0f32])
+    // The second slot's base is the first slot's base plus its extent, so two slots of the same shape
+    // can never share an element.
+    match live_ok("bases", w, b) {
+        .Some(t) => { assert t.base == 4u64 },
+        .None => { return },
+    }
+}
+
+test "a fresh slot reads as zeros, never as the last token left behind" {
+    // `retire` keeps the pool's bytes (a decode loop must not reallocate per token), so the zero-fill at
+    // allocation is the only thing between a new slot and the numbers the last token left behind.
+    let w: Workspace = with_capacity(CAP)
+    let row: [u64; 4] = [4u64, 1u64, 1u64, 1u64]
+    let .Some(first) = alloc_ok("first", mut w, "token.0", row, 1u64) else { return }
+    match store(mut w, first, [3.5f32, -3.5f32, 1.0e30f32, -0.0f32]) {
+        .Ok { .. } => {},
+        _ => { std.r#test.fail_msg("the first round row store was refused") },
+    }
+    assert retire(mut w) == 1u64
+    let .Some(second) = alloc_ok("second", mut w, "token.1", row, 1u64) else { return }
+    row_bits("zeroed", w, second, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+}
+
+test "retire invalidates handles and gives the budget back" {
+    let w: Workspace = with_capacity(CAP)
+    let row: [u64; 4] = [1024u64, 1u64, 1u64, 1u64]
+    let .Some(a) = alloc_ok("live", mut w, "kv.layer0", row, 1u64) else { return }
+    assert w.used() == 1024u64
+    assert w.free() == CAP - 1024u64
+    assert w.alive() == 1u64
+    assert retire(mut w) == 1u64
+    // Every handle from the retired round refuses. A handle that still resolved would read the previous
+    // token's numbers into the next token's layer, which is a wrong answer that never looks wrong.
+    let index: u64 = a.index()
+    match slot_of(w, a) {
+        .Retired { index: got } => { assert got == index },
+        .Ok { tensor } => { std.r#test.fail_msg("a retired handle still resolved as ${tensor.name}") },
+    }
+    match row_of(w, a) {
+        .Retired { index: got } => { assert got == index },
+        .Ok { values } => { std.r#test.fail_msg("a retired handle read ${values.len()} elements") },
+    }
+    match store(mut w, a, [1.0f32, 2.0f32]) {
+        .Retired { index: got } => { assert got == index },
+        _ => { std.r#test.fail_msg("a retired handle accepted a store") },
+    }
+    assert w.alive() == 0u64
+    assert w.free() == CAP
+    // The round after a retire gets the whole budget again.
+    let .Some(b) = alloc_ok("after", mut w, "kv.layer0", row, 1u64) else { return }
+    assert w.used() == 1024u64
+    match live_ok("after", w, b) {
+        .Some(t) => { assert t.base == 0u64 },
+        .None => { return },
+    }
+}
+
+test "used, free and the slot count stay consistent across a whole layer" {
+    // The arithmetic a decode loop runs on: one round of allocations, then a retire, then the next
+    // token. `used + free == capacity` is the invariant the ceiling decision rests on.
+    let w: Workspace = with_capacity(512u64)
+    let qkv: [u64; 4] = [128u64, 1u64, 1u64, 1u64]
+    let ff: [u64; 4] = [256u64, 1u64, 1u64, 1u64]
+    let .Some(x) = alloc_ok("x", mut w, "attn.x", qkv, 1u64) else { return }
+    let .Some(y) = alloc_ok("y", mut w, "ffn.y", ff, 1u64) else { return }
+    assert w.used() == 384u64
+    assert w.free() == 128u64
+    assert w.alive() == 2u64
+    assert w.used() + w.free() == 512u64
+    // A third slot of 256 does not fit what 128 leaves.
+    match alloc(mut w, "ffn.z", ff, 1u64) {
+        .NoRoom { wanted, remaining, .. } => {
+            assert wanted == 256u64
+            assert remaining == 128u64
+        },
+        _ => { std.r#test.fail_msg("256 elements were granted in 128 of room") },
+    }
+    assert w.used() + w.free() == 512u64
+    assert w.alive() == 2u64
+    assert retire(mut w) == 2u64
+    assert w.used() == 0u64
+    assert w.free() == 512u64
+    assert w.alive() == 0u64
+}
