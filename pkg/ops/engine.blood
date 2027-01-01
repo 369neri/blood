@@ -133,7 +133,7 @@ pub fn matvec_reference(
 
     let out: Vec<f32> = Vec.new<f32>()
     for r: u64 in 0u64..v.rows {
-        let wv: Vec<f32> = match seam.row_weights(m, v, r) {
+        let wv: Vec<f32> = match seam.row_weights(m, v, r)? {
             .Ok { weights } => weights,
             .Refused { why } => return .Refused { why: .SeamRow { row: r, why: why }, key: key },
             .NoRow { why } => return .Refused { why: .RowDecode { why: why }, key: key },
@@ -176,7 +176,7 @@ pub fn matvec_fused(
     let .Some(span) = v.data_span() else {
         return .Refused { why: .PayloadAbsent, key: key }
     }
-    let bytes = match m.artifact.read_span(m.path.clone(), span) {
+    let bytes = match m.artifact.read_span(m.path.clone(), span)? {
         .Ok { bytes } => bytes,
         .Refused { why: _ } => return .Refused { why: .PayloadAbsent, key: key },
     }
