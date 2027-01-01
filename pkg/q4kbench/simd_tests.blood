@@ -1,0 +1,75 @@
+/// Correctness gates for the vectorized quantized-dot provider (`DotSimd`), the path row 19 priced.
+///
+/// The scalar walk in `fused.blood` and this one do the same arithmetic in a different order: eight
+/// weights per step instead of one, an FMA instead of a multiply and an add, and a lane-wise
+/// accumulator folded at the end of the row. f32 addition is not associative, so the two sides agree
+/// to rounding and not bit-for-bit. That is a fact about floating point, not a license: the bar below
+/// is a named relative deviation, and `apps/q4kratio` prints the observed maximum next to the ratio so
+/// the number in the receipt is measured rather than chosen. A bar nobody measured is a bar that will
+/// be lowered the first time it is inconvenient.
+///
+/// The negative control is not against the tolerance: it compares two payloads that differ by one bit,
+/// so a provider that ignored the bytes could never pass it, however loose the agreement bar is.
+namespace q4kbench
+
+/// The bar: absolute slack plus a relative term in the oracle's own magnitude.
+priv const SIMD_ATOL: f32 = 0.001f32
+priv const SIMD_RTOL: f32 = 0.0001f32
+
+priv fn inside_bar(got: f32, want: f32) -> bool {
+    (got - want).abs() <= SIMD_ATOL + SIMD_RTOL * want.abs()
+}
+
+test "DotSimd agrees with the scalar oracle inside the named bar" {
+    let s: Shape = shape_at(0u64)
+    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    let x: Vec<f32> = make_activations(s.k, SEED_ACTIVATION)
+    let blocks: u64 = blocks_per_row(s.k)
+    let want: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    let got: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    provide { DotScalar } { QuantDot.gemv(packed, s.rows, blocks, x, mut want)? }
+    provide { DotSimd } { QuantDot.gemv(packed, s.rows, blocks, x, mut got)? }
+    for i: u64 in 0..s.rows {
+        assert inside_bar(got[i], want[i])
+    }
+}
+
+test "DotSimd reads the payload - one bit moves the output" {
+    let s: Shape = shape_at(0u64)
+    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    let x: Vec<f32> = make_activations(s.k, SEED_ACTIVATION)
+    let blocks: u64 = blocks_per_row(s.k)
+    let a: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    let b: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    provide { DotSimd } { QuantDot.gemv(packed, s.rows, blocks, x, mut a)? }
+    let flipped: Vec<u8> = Vec.with_capacity(packed.len())
+    for i: u64 in 0..packed.len() {
+        if i == quant.Q4K_HEADER_BYTES {
+            flipped.push(packed[i] ^ 0x01u8)
+        } else {
+            flipped.push(packed[i])
+        }
+    }
+    provide { DotSimd } { QuantDot.gemv(flipped, s.rows, blocks, x, mut b)? }
+    assert a[0u64] != b[0u64]
+}
+
+test "DotSimd refuses a short buffer for the same reason the oracle does" {
+    let s: Shape = shape_at(0u64)
+    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    let x: Vec<f32> = make_activations(s.k, SEED_ACTIVATION)
+    let blocks: u64 = blocks_per_row(s.k)
+    let y: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    let keep: u64 = (s.rows * blocks - 1u64) * quant.Q4K_BLOCK_BYTES
+    let short: Vec<u8> = Vec.with_capacity(keep)
+    for i: u64 in 0..keep {
+        short.push(packed[i])
+    }
+    let refused: bool = false
+    try {
+        provide { DotSimd } { QuantDot.gemv(short, s.rows, blocks, x, mut y)? }
+    } catch {
+        DotError.BufferTooSmall { .. } => { refused = true }
+    }
+    assert refused
+}
