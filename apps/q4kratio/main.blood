@@ -165,7 +165,7 @@ priv fn run_dots(idx: u64, mut sink: u64) -> DotPair fails { q4kbench.DotError }
     provide { q4kbench.DotScalar } { q4kbench.QuantDot.gemv(packed, s.rows, q4kbench.blocks_per_row(s.k), x, mut want)? }
     provide { q4kbench.DotSimd } { q4kbench.QuantDot.gemv(packed, s.rows, q4kbench.blocks_per_row(s.k), x, mut got)? }
     // Relative to the oracle's own magnitude, floored so a near-zero row cannot invent a deviation.
-    let mut dev: f64 = 0.0f64
+    let dev: f64 = 0.0f64
     for i: u64 in 0..s.rows {
         let d: f64 = (got[i] - want[i]).abs().to_f64() / (0.001f64 + want[i].abs().to_f64())
         if d > dev { dev = d }
