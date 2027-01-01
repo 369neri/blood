@@ -21,7 +21,7 @@ priv const TOKEN_EMBD: str = "token_embd.weight"
 priv const N_EMBD: u64 = 256u64
 
 priv fn tiny_model() -> Option<seam.Model> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
-    match seam.open_model(M3_TINY) {
+    match seam.open_model(M3_TINY)? {
         .Ok { model } => .Some(model),
         .Refused { why, key } => {
             std.r#test.fail_msg("${M3_TINY}: the seam refused it: ${std.text.show(why)} (${key})")
@@ -107,7 +107,7 @@ test "the seam's row path and this package's own walk agree element for element 
         let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
         let .Some(y1) = grant("y_ref", mut ws, "y_ref", N_EMBD) else { assert false }
         let .Some(y2) = grant("y_fused", mut ws, "y_fused", N_EMBD) else { assert false }
-        match tensor.store(mut ws, xs, ramp(N_EMBD).view()) {
+        match tensor.store(mut ws, xs, ramp(N_EMBD).view_linear()) {
             .Ok { written } => { assert written == N_EMBD },
             .WrongExtent { name, expected, got } => {
                 std.r#test.fail_msg("x is ${expected} elements, the ramp wrote ${got}")
@@ -148,7 +148,7 @@ test "the two paths agree on an unpacked tensor too, so the walk cannot assume p
         let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
         let .Some(y1) = grant("y_ref", mut ws, "y_ref", N_EMBD) else { assert false }
         let .Some(y2) = grant("y_fused", mut ws, "y_fused", N_EMBD) else { assert false }
-        match tensor.store(mut ws, xs, ramp(N_EMBD).view()) {
+        match tensor.store(mut ws, xs, ramp(N_EMBD).view_linear()) {
             .Ok { written: _ } => {},
             _ => { std.r#test.fail_msg("the input could not be written") },
         }

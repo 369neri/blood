@@ -89,7 +89,7 @@ priv fn finish(
     out: Vec<f32>,
     v: seam.View
 ) -> MatvecOutcome {
-    match tensor.store(mut ws, y, out.view()) {
+    match tensor.store(mut ws, y, out.view_linear()) {
         .Ok { written } => return .Ok { rows: v.rows, written: written },
         .Retired { index } => return .Refused { why: .RetiredSlot { index: index }, key: v.name.clone() },
         .WrongExtent { name, expected, got } => return .Refused {
@@ -141,7 +141,7 @@ pub fn matvec_reference(
         if wv.len() != xv.len() {
             return .Refused { why: .RowWindow { row: r, got: wv.len(), want: xv.len() }, key: key }
         }
-        out.push(dot(wv.view(), xv.view()))
+        out.push(dot(wv.view_linear(), xv.view_linear()))
     }
     return finish(mut ws, y, out, v)
 }
@@ -207,7 +207,7 @@ pub fn matvec_fused(
         if wv.len() != xv.len() {
             return .Refused { why: .RowWindow { row: r, got: wv.len(), want: xv.len() }, key: key }
         }
-        out.push(dot(wv.view(), xv.view()))
+        out.push(dot(wv.view_linear(), xv.view_linear()))
     }
     return finish(mut ws, y, out, v)
 }
