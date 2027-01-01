@@ -97,7 +97,7 @@ priv fn same_rows(label: str, ws: tensor.Workspace, a: tensor.SlotId, b: tensor.
 
 test "the seam's row path and this package's own walk agree element for element on packed rows" {
     provide { std.sys.SystemFs } {
-        let .Some(m) = tiny_model() else { assert false }
+        let .Some(m) = tiny_model()? else { assert false }
         let .Some(v) = view_of("packed", m, ATTN_Q) else { assert false }
         assert v.elem_type == quant.GGML_TYPE_Q4_K
         assert v.row_elements == N_EMBD
@@ -115,11 +115,11 @@ test "the seam's row path and this package's own walk agree element for element 
             .Retired { index } => { std.r#test.fail_msg("slot ${index} was retired before the input was written") },
         }
 
-        match matvec_reference(mut ws, m, v, xs, y1) {
+        match matvec_reference(mut ws, m, v, xs, y1)? {
             .Ok { rows, written } => { assert rows == N_EMBD && written == N_EMBD },
             _ => { std.r#test.fail_msg("the reference matvec over ${ATTN_Q} refused") },
         }
-        match matvec_fused(mut ws, m, v, xs, y2) {
+        match matvec_fused(mut ws, m, v, xs, y2)? {
             .Ok { rows, written } => { assert rows == N_EMBD && written == N_EMBD },
             _ => { std.r#test.fail_msg("the fused matvec over ${ATTN_Q} refused") },
         }
@@ -139,7 +139,7 @@ test "the seam's row path and this package's own walk agree element for element 
 
 test "the two paths agree on an unpacked tensor too, so the walk cannot assume packing" {
     provide { std.sys.SystemFs } {
-        let .Some(m) = tiny_model() else { assert false }
+        let .Some(m) = tiny_model()? else { assert false }
         let .Some(v) = view_of("unpacked", m, TOKEN_EMBD) else { assert false }
         assert v.elem_type == quant.GGML_TYPE_F32
         assert v.row_elements == N_EMBD
@@ -152,11 +152,11 @@ test "the two paths agree on an unpacked tensor too, so the walk cannot assume p
             .Ok { written: _ } => {},
             _ => { std.r#test.fail_msg("the input could not be written") },
         }
-        match matvec_reference(mut ws, m, v, xs, y1) {
+        match matvec_reference(mut ws, m, v, xs, y1)? {
             .Ok { rows: _, written: _ } => {},
             _ => { std.r#test.fail_msg("the reference matvec over ${TOKEN_EMBD} refused") },
         }
-        match matvec_fused(mut ws, m, v, xs, y2) {
+        match matvec_fused(mut ws, m, v, xs, y2)? {
             .Ok { rows: _, written: _ } => {},
             _ => { std.r#test.fail_msg("the fused matvec over ${TOKEN_EMBD} refused") },
         }
@@ -168,12 +168,12 @@ test "the two paths agree on an unpacked tensor too, so the walk cannot assume p
 
 test "a vector that is not one number per row element refuses, from both paths, with both figures" {
     provide { std.sys.SystemFs } {
-        let .Some(m) = tiny_model() else { assert false }
+        let .Some(m) = tiny_model()? else { assert false }
         let .Some(v) = view_of("x extent", m, ATTN_Q) else { assert false }
         let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
         let .Some(xs) = grant("x short", mut ws, "x", 8u64) else { assert false }
         let .Some(y1) = grant("y", mut ws, "y", N_EMBD) else { assert false }
-        match matvec_reference(mut ws, m, v, xs, y1) {
+        match matvec_reference(mut ws, m, v, xs, y1)? {
             .Refused { why: .XExtent { got, want }, key } => {
                 assert got == 8u64 && want == N_EMBD && key == ATTN_Q
             }
@@ -184,7 +184,7 @@ test "a vector that is not one number per row element refuses, from both paths, 
                 std.r#test.fail_msg("a short x was accepted: rows ${rows} written ${written}")
             }
         }
-        match matvec_fused(mut ws, m, v, xs, y1) {
+        match matvec_fused(mut ws, m, v, xs, y1)? {
             .Refused { why: .XExtent { got, want }, key } => {
                 assert got == 8u64 && want == N_EMBD && key == ATTN_Q
             }
@@ -195,13 +195,13 @@ test "a vector that is not one number per row element refuses, from both paths, 
 
 test "a destination that is not one number per row refuses, and the figures say which check fired" {
     provide { std.sys.SystemFs } {
-        let .Some(m) = tiny_model() else { assert false }
+        let .Some(m) = tiny_model()? else { assert false }
         let .Some(v) = view_of("y extent", m, ATTN_Q) else { assert false }
         let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
         let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
         // 64 x 2: a legal shape, an extent of 128, and not one number per row of a 256-row tensor.
         let .Some(ys) = grant("y short", mut ws, "y", 128u64) else { assert false }
-        match matvec_reference(mut ws, m, v, xs, ys) {
+        match matvec_reference(mut ws, m, v, xs, ys)? {
             .Refused { why: .YExtent { got, want }, key } => {
                 assert got == 128u64 && want == N_EMBD && key == ATTN_Q
             }
@@ -212,7 +212,7 @@ test "a destination that is not one number per row refuses, and the figures say 
                 std.r#test.fail_msg("a short y was accepted: rows ${rows} written ${written}")
             }
         }
-        match matvec_fused(mut ws, m, v, xs, ys) {
+        match matvec_fused(mut ws, m, v, xs, ys)? {
             .Refused { why: .YExtent { got, want }, key } => {
                 assert got == 128u64 && want == N_EMBD && key == ATTN_Q
             }
@@ -223,7 +223,7 @@ test "a destination that is not one number per row refuses, and the figures say 
 
 test "a handle from a retired round names itself as retired, and names which handle" {
     provide { std.sys.SystemFs } {
-        let .Some(m) = tiny_model() else { assert false }
+        let .Some(m) = tiny_model()? else { assert false }
         let .Some(v) = view_of("retired", m, ATTN_Q) else { assert false }
         let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
         let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
@@ -231,13 +231,13 @@ test "a handle from a retired round names itself as retired, and names which han
         assert tensor.retire(mut ws) == 2u64
         // `Arena.at` traps on an out-of-range id; without the liveness check this case aborts the run
         // instead of refusing, and a crash inside a layer is not an answer the operator can act on.
-        match matvec_reference(mut ws, m, v, xs, ys) {
+        match matvec_reference(mut ws, m, v, xs, ys)? {
             .Refused { why: .RetiredSlot { index }, key } => {
                 assert index == xs.index() && key == ATTN_Q
             }
             _ => { std.r#test.fail_msg("a retired handle was not refused as retired by the reference path") },
         }
-        match matvec_fused(mut ws, m, v, xs, ys) {
+        match matvec_fused(mut ws, m, v, xs, ys)? {
             .Refused { why: .RetiredSlot { index }, key } => {
                 assert index == xs.index() && key == ATTN_Q
             }
