@@ -1,0 +1,105 @@
+/// The vectorized quantized-dot walk (`DotSimd`) - the path row 19 priced, measured here and shipped
+/// nowhere.
+///
+/// What changes against `fused.blood` is the granularity of the arithmetic: eight weights per step, an
+/// FMA per step against eight activations loaded straight from `x`, and a lane-wise accumulator folded
+/// once at the end of the row. What does NOT change is the strategy being measured - the packed q4_K
+/// bytes are walked in place, the row's 256 `f32` weights are never materialized, and the format rules
+/// (super-block scales, the asymmetric 6-bit sub-block fields, weight order that is not byte order) are
+/// read through `quant`, the single owner, so this kernel and the oracle-gated decoder cannot drift into
+/// disagreeing about what a block means.
+///
+/// Pure Blood, no FFI and no ISA refusal: `std.simd` is the language's own vector surface and the
+/// toolchain's default x86-64 target is already `x86-64-v3` (AVX2). A kernel that needed a C shim and a
+/// runtime feature test would be a second thing to audit before it had earned anything.
+///
+/// Deliberately NOT done, and the ratio says so rather than hiding it: no repacked layout, no
+/// nibble-to-float widening in vector registers, no multi-token batching, no threading. The nibble decode
+/// is still scalar and lands in a vector through `from_array`; whether that decode is the ceiling is
+/// exactly the question this prototype exists to answer, and it is why the dot is vectorized alone.
+namespace q4kbench
+
+/// One low nibble as `f32`.
+@inline priv fn nib_lo(b: [u8], p: u64) -> f32 {
+    (b[p] & 0x0fu8).to_f32()
+}
+
+/// One high nibble as `f32`.
+@inline priv fn nib_hi(b: [u8], p: u64) -> f32 {
+    (b[p].to_u32() >> 4u32).to_u8().to_f32()
+}
+
+/// Accumulate 32 low-nibble weights of one sub-block into the lane-wise accumulator.
+///
+/// The weights live in `b[qs..qs + 32]` and the matching activations in `x[xbase..xbase + 32]`: the
+/// low nibbles of a byte group are the FIRST 32 weights of the group and the high nibbles the next 32,
+/// which is the one thing a vectorized walk must not "optimize" into byte order.
+@inline priv fn acc_lo(acc: simd<f32, 8>, b: [u8], qs: u64, x: [f32], xbase: u64,
+                      sc: simd<f32, 8>, mn: simd<f32, 8>) -> simd<f32, 8> {
+    let mut v: simd<f32, 8> = acc
+    for lane: u64 in 0..4u64 {
+        let o: u64 = lane * 8u64
+        let p: u64 = qs + o
+        let nib: simd<f32, 8> = std.simd.f32x8.from_array([
+            nib_lo(b, p), nib_lo(b, p + 1u64), nib_lo(b, p + 2u64), nib_lo(b, p + 3u64),
+            nib_lo(b, p + 4u64), nib_lo(b, p + 5u64), nib_lo(b, p + 6u64), nib_lo(b, p + 7u64),
+        ])
+        let w: simd<f32, 8> = std.simd.f32x8.fma(sc, nib, std.simd.f32x8.neg(mn))
+        v = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(x, xbase + o), v)
+    }
+    return v
+}
+
+/// Accumulate the 32 high-nibble weights of the same byte group. Same bytes, different nibble, and the
+/// activations sit 32 further along - the pair of calls below is what the format asks for.
+@inline priv fn acc_hi(acc: simd<f32, 8>, b: [u8], qs: u64, x: [f32], xbase: u64,
+                      sc: simd<f32, 8>, mn: simd<f32, 8>) -> simd<f32, 8> {
+    let mut v: simd<f32, 8> = acc
+    for lane: u64 in 0..4u64 {
+        let o: u64 = lane * 8u64
+        let p: u64 = qs + o
+        let nib: simd<f32, 8> = std.simd.f32x8.from_array([
+            nib_hi(b, p), nib_hi(b, p + 1u64), nib_hi(b, p + 2u64), nib_hi(b, p + 3u64),
+            nib_hi(b, p + 4u64), nib_hi(b, p + 5u64), nib_hi(b, p + 6u64), nib_hi(b, p + 7u64),
+        ])
+        let w: simd<f32, 8> = std.simd.f32x8.fma(sc, nib, std.simd.f32x8.neg(mn))
+        v = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(x, xbase + o), v)
+    }
+    return v
+}
+
+/// Dot of one packed q4_K row, eight weights at a time.
+priv fn dot_q4_k_row_vec(row: [u8], blocks: u64, x: [f32]) -> f32 {
+    let mut acc: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    for n: u64 in 0..blocks {
+        let at: u64 = n * quant.Q4K_BLOCK_BYTES
+        let b: [u8] = row[at..at + quant.Q4K_BLOCK_BYTES]
+        let d: f32 = quant.f16_to_f32(std.bytes.load_u16_le(b, 0u64))
+        let dmin: f32 = quant.f16_to_f32(std.bytes.load_u16_le(b, 2u64))
+        let xb: u64 = n * quant.QK_K
+        for g: u64 in 0..4u64 {
+            let qs: u64 = quant.Q4K_HEADER_BYTES + 32u64 * g
+            let base: u64 = xb + 64u64 * g
+            acc = acc_lo(
+                acc, b, qs, x, base,
+                std.simd.f32x8.splat(d * quant.sub_scale(2u64 * g, b).to_f32()),
+                std.simd.f32x8.splat(dmin * quant.sub_min(2u64 * g, b).to_f32()))
+            acc = acc_hi(
+                acc, b, qs, x, base + 32u64,
+                std.simd.f32x8.splat(d * quant.sub_scale(2u64 * g + 1u64, b).to_f32()),
+                std.simd.f32x8.splat(dmin * quant.sub_min(2u64 * g + 1u64, b).to_f32()))
+        }
+    }
+    return std.simd.f32x8.reduce_add(acc)
+}
+
+/// The vectorized provider: the same `QuantDot` contract, answered eight weights per step.
+pub layer DotSimd: QuantDot {
+    fn gemv(packed: [u8], rows: u64, blocks: u64, x: [f32], mut y: [f32]) fails { DotError } {
+        check_dot_buffers(packed, rows, blocks, x, y)?
+        let stride: u64 = blocks * quant.Q4K_BLOCK_BYTES
+        for i: u64 in 0..rows {
+            y[i] = dot_q4_k_row_vec(packed[i * stride..(i + 1u64) * stride], blocks, x)
+        }
+    }
+}
