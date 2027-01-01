@@ -1,0 +1,16 @@
+/// `decode`: the model card and (next) the decode step — the seam between an artifact and a graph.
+///
+/// `model.blood` turns a GGUF artifact into the numbers a decode step needs, or a named refusal. It
+/// reads a tensor *table*, never a payload, so it costs a table walk. Pure Blood: `caps: []`, zero
+/// `unsafe`, zero FFI; the tests ask for the filesystem (`test_caps: [.Fs]`) to open fixtures, the same
+/// shape `pkg/gguf` uses.
+Package {
+    name: "decode"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "gguf" },
+        Dep { name: "quant" },
+    ]
+}

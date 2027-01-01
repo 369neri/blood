@@ -1,0 +1,104 @@
+/// The model card, pinned against tracked synthetic artifacts.
+///
+/// The fixtures come from `ops/m3-artifact.py` in the product repo (fixed seed, so their bytes and
+/// hashes are reproducible, and the expected values below are that script's own manifest, not numbers
+/// read back out of the reader). Why synthetic: there is no small model artifact anywhere in the trail
+/// — the model store holds one family whose parts are ~9-11 GB — and M3's first requirement is an
+/// artifact whose metadata and tensor table are *known*, so a wrong card is a wrong assertion rather
+/// than a mystery. Real weights remain an open owner decision (plan row 22).
+///
+/// The refusals matter more than the acceptance: an artifact that lies about a tensor's shape, or is
+/// missing a tensor its metadata promises, must be refused by name. A card that quietly decoded a
+/// 1-layer file as a 2-layer model would produce a decode step reading past the table — the same class
+/// of defect M1 paid for with `Status.SplitArtifact`.
+namespace decode
+
+priv const FX: str = "pkg/decode/fixtures/"
+
+priv fn card_of(path: str) -> CardOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = gguf.load_artifact(path)?
+    assert a.info.status == .Ok
+    return model_card(a)
+}
+
+/// Same card, without the "this file is a whole artifact" assertion — the path the negative cases
+/// take, where the artifact's own status is part of what is being pinned.
+priv fn card_raw(path: str) -> CardOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = gguf.load_artifact(path)?
+    return model_card(a)
+}
+
+test "the card reads a whole qwen2 artifact: metadata, head split, and 26 tensors" {
+    provide { std.sys.SystemFs } {
+        match card_of("${FX}m3-tiny.gguf")? {
+            .Ok { card: c } => {
+                assert c.n_layer == 2u64
+                assert c.n_embd == 256u64
+                assert c.n_ff == 512u64
+                assert c.n_head == 4u64
+                assert c.n_kv_head == 2u64
+                assert c.head_dim == 64u64
+                assert c.kv_dim == 128u64      // GQA made explicit: 2 kv heads x 64
+                assert c.vocab == 64u64
+                assert c.ctx_train == 256u64
+                assert c.alignment == 32u64
+                assert c.tensor_count == 26u64
+                assert c.q4k_tensors == 14u64  // 7 linear tensors per layer x 2 layers
+                assert c.f32_tensors == 12u64  // embeddings, norms, biases
+                // f32 metadata, compared with the tolerance a decimal literal round trip allows.
+                assert c.rms_eps > 0.0000099f32 && c.rms_eps < 0.0000101f32
+                assert c.rope_base > 9999.0f32 && c.rope_base < 10001.0f32
+                // The file size is the artifact's own `fstat`, not the window length.
+                assert c.file_size == 740352u64
+            }
+            .Refused { why: w, key: k } => std.r#test.fail_msg("card refused: ${std.text.show(w)} at ${k}"),
+        }
+    }
+}
+
+test "an artifact that lies about a tensor's shape is refused by tensor name" {
+    provide { std.sys.SystemFs } {
+        // The metadata says head_count_kv(2) x head_dim(64) = 128 kv rows; this file declares 64.
+        match card_of("${FX}m3-tiny-broken-shape.gguf")? {
+            .Ok { card: c } => std.r#test.fail_msg("expected a shape refusal, got a card: kv_dim ${c.kv_dim}"),
+            .Refused { why: w, key: k } => {
+                assert w == .WrongTensorShape
+                assert k == "blk.0.attn_k.weight"
+            }
+        }
+    }
+}
+
+test "an artifact missing a tensor its metadata promises is refused by tensor name" {
+    provide { std.sys.SystemFs } {
+        // 13 tensors where block_count promises 14. Reading it as a smaller model is the failure mode
+        // this rule exists to stop.
+        match card_of("${FX}m3-tiny-broken-missing.gguf")? {
+            .Ok { card: c } => std.r#test.fail_msg("expected a missing-tensor refusal, got a card: ${std.text.show(c.n_layer)} layers"),
+            .Refused { why: w, key: k } => {
+                assert w == .MissingTensor
+                assert k == "blk.0.ffn_norm.weight"
+            }
+        }
+    }
+}
+
+test "a foreign architecture and a split part are both refused before any tensor is read" {
+    provide { std.sys.SystemFs } {
+        // Both fixtures belong to `pkg/gguf`: the first declares `general.architecture = tinygguf`,
+        // the second is part 0 of a split pair. Reusing them is deliberate — it pins that the rule M1
+        // enforced at the artifact layer still holds one layer up, where the caller has already decided
+        // to load a model.
+        match card_raw("pkg/gguf/fixtures/gguf/tiny.gguf")? {
+            .Ok { card: c } => std.r#test.fail_msg("expected UnsupportedArch, got a card: ${c.n_embd} wide"),
+            .Refused { why: w, key: k } => {
+                assert w == .UnsupportedArch
+                assert k == "general.architecture"
+            }
+        }
+        match card_raw("pkg/gguf/fixtures/gguf/tiny_split_p0.gguf")? {
+            .Ok { card: c } => std.r#test.fail_msg("a split part reached a card: ${c.n_embd} wide"),
+            .Refused { why: w, key: _ } => assert w == .SplitArtifact,
+        }
+    }
+}
