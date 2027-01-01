@@ -1,0 +1,63 @@
+/// Correctness gates for the `QuantDot` service (row 19's oracle side).
+///
+/// These exist before any vectorized provider does. The point is not to certify the scalar loop -
+/// `pkg/quant`'s oracle vectors already do that - it is to pin the *service contract* (buffers, shape,
+/// and the fact that the service answers exactly the walk `fused.blood` walks) so that when a second
+/// provider arrives, a disagreement between them is evidence about the new kernel and not about the seam
+/// that was added to compare them.
+namespace q4kbench
+
+test "QuantDot answers the walk fused.blood walks" {
+    let s: Shape = shape_at(0u64)
+    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    let x: Vec<f32> = make_activations(s.k, SEED_ACTIVATION)
+    let blocks: u64 = blocks_per_row(s.k)
+    let direct: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    let served: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    gemv_q4_k(packed, s.rows, blocks, x, mut direct)
+    let ran: bool = (try provide { DotScalar } { QuantDot.gemv(packed, s.rows, blocks, x, mut served) }) is .Ok
+    assert ran
+    // Same walk, same additions, in the same order: this is bit-for-bit, not a tolerance.
+    for i: u64 in 0..s.rows {
+        assert direct[i] == served[i]
+    }
+}
+
+test "QuantDot refuses a buffer short of the declared rows" {
+    let s: Shape = shape_at(0u64)
+    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    let x: Vec<f32> = make_activations(s.k, SEED_ACTIVATION)
+    let blocks: u64 = blocks_per_row(s.k)
+    let y: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    // One block short of what the declared row count asks for.
+    let keep: u64 = (s.rows * blocks - 1u64) * quant.Q4K_BLOCK_BYTES
+    let short: Vec<u8> = Vec.with_capacity(keep)
+    for i: u64 in 0..keep {
+        short.push(packed[i])
+    }
+    assert short.len() == keep
+    let refused: bool = (try provide { DotScalar } { QuantDot.gemv(short, s.rows, blocks, x, mut y) }) is .Err
+    assert refused
+}
+
+test "one byte of the payload moves the output - the walk reads the bytes" {
+    let s: Shape = shape_at(0u64)
+    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+    let x: Vec<f32> = make_activations(s.k, SEED_ACTIVATION)
+    let blocks: u64 = blocks_per_row(s.k)
+    let a: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    let b: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+    provide { DotScalar } { QuantDot.gemv(packed, s.rows, blocks, x, mut a) }
+    // The first nibble byte of block 0, flipped. A provider that ignored the payload would pass a
+    // comparison test on two identical payloads and fail here.
+    let flipped: Vec<u8> = Vec.with_capacity(packed.len())
+    for i: u64 in 0..packed.len() {
+        if i == quant.Q4K_HEADER_BYTES {
+            flipped.push(packed[i] ^ 0x01u8)
+        } else {
+            flipped.push(packed[i])
+        }
+    }
+    provide { DotScalar } { QuantDot.gemv(flipped, s.rows, blocks, x, mut b) }
+    assert a[0u64] != b[0u64]
+}

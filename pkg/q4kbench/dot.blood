@@ -1,0 +1,52 @@
+/// The quantized-dot question as a swappable service (`QuantDot`).
+///
+/// Row 19 of `ENGINE-PLAN.md` decides that the shipping kernel is the quantized-dot path and that the
+/// scalar fused loop in `fused.blood` becomes the oracle it is checked against. An oracle you cannot
+/// swap is not an oracle: `ratio.blood` says the same thing about the bound, and `blas.Blas` proves the
+/// pattern works in this toolchain (one call site answers `blas.Ref` and `blas.cblas.Live`). So both
+/// walks are declared as one behavior with more than one provider, and every comparison is a lexical
+/// `provide`, never a global setting.
+///
+/// The contract is the *strategy*, not an implementation detail: walk packed q4_K blocks and produce one
+/// output per row, without materializing a row's weights as `f32`. A provider that materializes the row
+/// is answering a different question and belongs in `ratio.blood` under a different name.
+///
+/// Everything here is measurement scaffolding, not a shipped kernel. If the prototype prices out, the
+/// kernel moves to its owning package and this copy is deleted in the same pass.
+namespace q4kbench
+
+/// Why a quantized-dot provider could not run.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum DotError {
+    /// A slice held fewer elements than the declared shape requires. Named rather than measured short:
+    /// a shortfall read as a speed difference is how a ratio becomes a story.
+    BufferTooSmall { expected: u64, actual: u64 },
+}
+
+/// `y[i] = row(i) . x` for `i` in `0..rows`, over `packed` as `rows` rows of `blocks` q4_K blocks.
+pub service QuantDot {
+    fn gemv(packed: [u8], rows: u64, blocks: u64, x: [f32], mut y: [f32]) fails { DotError }
+}
+
+/// Shape checks shared by every provider, so a comparison never runs on a truncated buffer.
+priv fn check_dot_buffers(packed: [u8], rows: u64, blocks: u64, x: [f32], y: [f32]) fails { DotError } {
+    let need_packed: u64 = rows * blocks * quant.Q4K_BLOCK_BYTES
+    if packed.len() < need_packed {
+        fail DotError.BufferTooSmall { expected: need_packed, actual: packed.len() }
+    }
+    let need_x: u64 = blocks * quant.QK_K
+    if x.len() < need_x {
+        fail DotError.BufferTooSmall { expected: need_x, actual: x.len() }
+    }
+    if y.len() < rows {
+        fail DotError.BufferTooSmall { expected: rows, actual: y.len() }
+    }
+}
+
+/// The scalar fused walk - the oracle row 19 keeps, not the shipping kernel.
+pub layer DotScalar: QuantDot {
+    fn gemv(packed: [u8], rows: u64, blocks: u64, x: [f32], mut y: [f32]) fails { DotError } {
+        check_dot_buffers(packed, rows, blocks, x, y)?
+        gemv_q4_k(packed, rows, blocks, x, mut y)
+    }
+}
