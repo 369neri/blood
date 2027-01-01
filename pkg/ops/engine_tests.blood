@@ -1,5 +1,3 @@
-@(package = @("package.blood"))
-
 /// The join, pinned. Every case here aims at a question whose forgiving answer is a plausible model: a
 /// walk that mis-slices a row, a matvec that padded a short `x`, a destination sized to the inner
 /// extent instead to the rows, a handle that outlived the round it came from. Each produces numbers
@@ -22,7 +20,7 @@
 /// recorded as defensive unreachability, not gates, and are left out of the mutation table. What is
 /// gated is the thing that can actually go wrong: that the walk read the right bytes, which a wrong row
 /// offset reddens through the agreement cases.
-namespace ops_tests
+namespace ops
 
 priv const M3_TINY: str = "pkg/decode/fixtures/m3-tiny.gguf"
 priv const ATTN_Q: str = "blk.0.attn_q.weight"
