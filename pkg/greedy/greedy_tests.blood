@@ -1,0 +1,150 @@
+/// The greedy step, pinned on the cases that decide a stream.
+///
+/// What is under test is not "does argmax find the biggest number" — it does, trivially. What is under
+/// test is the four decisions that make two runs of the same artifact answer with the same ids, which
+/// is what M3's gate compares (a bound math path and our own kernels, same prompt, same ids):
+///
+///   1. an empty row **refuses**; `0` is a token id, so answering with it invents a token;
+///   2. a tie takes the **lowest index**, so a max that appears twice cannot depend on scan order;
+///   3. a candidate that is not a finite number **refuses the row** and names its position, rather
+///      than being skipped (the skip is the forgiving answer, and it still returns a plausible id);
+///   4. the winner is found by comparison, **not** by seeding the best at `0.0` — every logit in a
+///      real row is negative, so a seed of `0.0` silently returns token 0 forever.
+///
+/// The expected ids are stamped here by hand, not produced by a second implementation. A second
+/// sampler in this tree would be a second owner of one behavior, and the two agreeing would prove
+/// only that they were written the same way.
+///
+/// Each numbered decision above owns a case that reddens when the rule is deleted or loosened, which
+/// is what `ops/guard-sweep.sh` plus `ops/greedy-guard-sweep.py` in the product repo check: a refusal
+/// rule no case can break is a comment, not a gate.
+namespace greedy
+
+priv fn want_id(label: str, logits: [f32], want: u64) -> () needs { std.test.Asserts } {
+    match greedy_token(logits) {
+        .Ok { token } => {
+            if token != want {
+                std.r#test.fail_msg("${label}: expected token ${want}, got ${token}")
+            }
+            if token >= logits.len() {
+                std.r#test.fail_msg("${label}: token ${token} is outside a row of ${logits.len()}")
+            }
+        },
+        .Empty => {
+            std.r#test.fail_msg("${label}: expected token ${want}; the step refused an empty row")
+        },
+        .Poisoned { at } => {
+            std.r#test.fail_msg("${label}: expected token ${want}; the step refused candidate ${at}")
+        },
+    }
+}
+
+priv fn want_refusal(label: str, logits: [f32], want_at: u64) -> () needs { std.test.Asserts } {
+    match greedy_token(logits) {
+        .Ok { token } => {
+            std.r#test.fail_msg("${label}: expected a refusal at ${want_at}, got token ${token}")
+        },
+        .Empty => {
+            std.r#test.fail_msg("${label}: expected a refusal at ${want_at}, got an empty-row refusal")
+        },
+        .Poisoned { at } => {
+            if at != want_at {
+                std.r#test.fail_msg("${label}: expected the refusal to name ${want_at}, named ${at}")
+            }
+        },
+    }
+}
+
+test "an empty row refuses: 0 is a token id, so it is not a filler answer" {
+    let row: Vec<f32> = []
+    match greedy_token(row.view_of()) {
+        .Ok { token } => {
+            std.r#test.fail_msg("an empty row answered with token ${token}")
+        },
+        .Empty => { assert true },
+        .Poisoned { at } => {
+            std.r#test.fail_msg("an empty row reported candidate ${at} as poisoned")
+        },
+    }
+    // A one-element row is not empty and has exactly one answer.
+    want_id("single", [4.0f32], 0u64)
+}
+
+test "the winner is the largest logit, not the first one, and not the seed" {
+    // All-negative rows are the normal case for log-probabilities: a best seeded at 0.0 would return
+    // token 0 for every one of these, and every one of those looks like a finished sentence.
+    want_id("all negative", [-5.0f32, -1.0f32, -3.0f32], 1u64)
+    want_id("max last", [-2.0f32, -9.0f32, -0.5f32], 2u64)
+    want_id("max first", [9.0f32, -1.0f32, -1.0f32], 0u64)
+    want_id("all equal negative", [-7.0f32, -7.0f32, -7.0f32], 0u64)
+    want_id("wide row", [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32, 1.0f32], 6u64)
+}
+
+test "a tie answers with the lowest index, so scan order cannot move the stream" {
+    // `>` versus `>=` is the whole difference here, and it is the difference between two different
+    // streams the moment a model puts two equal logits on the row (quantized math does exactly that).
+    want_id("tie low", [1.0f32, 7.0f32, 4.0f32, 7.0f32, 2.0f32], 1u64)
+    want_id("tie adjacent", [0.0f32, 0.0f32], 0u64)
+    want_id("tie at the end", [3.0f32, 8.0f32, 8.0f32], 1u64)
+}
+
+test "signed zero does not move the answer" {
+    // `-0.0` and `0.0` compare equal, so the tie rule decides; a row that mixes them must not shuffle.
+    want_id("neg zero first", [-0.0f32, 0.0f32, 0.0f32], 0u64)
+    want_id("neg zero only", [-0.0f32, -0.0f32], 0u64)
+    want_id("pos beats neg zero", [-0.0f32, 0.00000000000000000000000000000000000001f32], 1u64)
+}
+
+test "a NaN candidate refuses the row and names its position" {
+    // The forgiving version skips it and still answers. It would answer *differently* depending on
+    // whether the NaN sat before or after the winner, which is exactly the silent split this gate
+    // exists to prevent.
+    want_refusal("nan mid", [1.0f32, 5.0f32, std.f32.NAN, 4.0f32], 2u64)
+    want_refusal("nan first", [std.f32.NAN, 5.0f32], 0u64)
+    want_refusal("nan last", [5.0f32, 4.0f32, std.f32.NAN], 2u64)
+    want_refusal("nan everywhere", [std.f32.NAN, std.f32.NAN], 0u64)
+}
+
+test "an infinite candidate refuses the row rather than winning it" {
+    // `+INFINITY` is the largest thing a row can hold, so a `>` scan would happily return it. It means
+    // the math upstream overflowed; a token out of it is not an answer. `-INFINITY` is refused for the
+    // same reason: it is not a very small logit, it is a value outside the numbers.
+    want_refusal("plus inf wins the scan", [std.f32.INFINITY, 5.0f32, 4.0f32], 0u64)
+    want_refusal("plus inf late", [5.0f32, 4.0f32, std.f32.NEG_INFINITY], 2u64)
+    want_refusal("minus inf mid", [-1.0f32, std.f32.NEG_INFINITY, -2.0f32], 1u64)
+    want_refusal("all inf", [std.f32.NEG_INFINITY, std.f32.INFINITY], 0u64)
+}
+
+test "hand-stamped ids over rows a real decode would produce" {
+    // Sizes and shapes borrowed from the accepted synthetic artifact's vocabulary width (64), with the
+    // winner placed by hand. Expected ids are written here, not computed anywhere.
+    let narrow: [f32] = [-0.25f32, -0.75f32, 0.125f32, -0.125f32, 0.125f32]
+    want_id("narrow row", narrow, 2u64)
+    let near: [f32] = [-1.0e38f32, 1.0e-38f32, -1.0e-38f32, 1.0e38f32]
+    want_id("extremes", near, 3u64)
+    let sub: [f32] = [0.0f32, 0.000000000000000000000000000000000000000000001f32, -0.0f32]
+    want_id("subnormal beats zero", sub, 1u64)
+    let plateau: [f32] = [-2.0f32, -2.0f32, -2.0f32, -1.5f32, -1.5f32, -2.0f32]
+    want_id("plateau then pair", plateau, 3u64)
+}
+
+test "the step adds nothing of its own: the same row answers twice, inside its own width" {
+    // Two runs must agree, and the id must always be a valid index. Both are properties the M3 stream
+    // gate leans on: it compares two math paths, so the step in the middle has to be a constant.
+    let row: [f32] = [3.5f32, -4.0f32, 3.5f32, 9.0f32, -0.0f32]
+    let first = greedy_token(row)
+    let second = greedy_token(row)
+    match first {
+        .Ok { token } => {
+            assert token == 3u64
+            assert token < row.len()
+            match second {
+                .Ok { token: again } => { assert again == token },
+                .Empty => { assert false },
+                .Poisoned { at } => { assert false },
+            }
+        },
+        .Empty => { assert false },
+        .Poisoned { at } => { assert false },
+    }
+}

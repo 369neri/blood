@@ -1,0 +1,25 @@
+/// `greedy`: one step of the cheapest decode there is — a row of logits in, one token id out.
+///
+/// Pure Blood: `caps: []`, zero `unsafe`, zero FFI, no filesystem, no clock, no random number. That
+/// last one is the point of the package being separate: the M3 milestone gate is a *byte-identical
+/// greedy token stream* through two different math paths, and a stream can only be compared if the
+/// step that turns numbers into ids adds nothing of its own. Every decision that could make two runs
+/// differ lives in this file, once, and is named in `greedy_tests.blood`.
+///
+/// What it deliberately does not do. No temperature, no top-k, no top-p, no penalties — those are L4
+/// sampler features and M3 is CPU greedy. Writing them now would be code nobody reads, and each one
+/// would put a random draw or a threshold between the two paths the milestone is trying to compare.
+///
+/// Why the refusals are refusals. Both are cases where the forgiving answer is a plausible token:
+/// an empty row answered with `0` returns a real id from a vocabulary (usually the pad or the BOS),
+/// and a row with a NaN in it still has a largest element unless someone decides otherwise. The
+/// decision here is to **refuse the whole row when any candidate is not a finite number** rather than
+/// skip the bad candidate. Skipping is what a "robust" accessor reaches for, and it converts an
+/// upstream overflow into a fluent sentence built from numbers that were never a distribution. This
+/// is a decision, not a law: it can be overruled in favour of dropping the candidate, and if it is,
+/// `greedy_tests.blood` has a case that must change with it.
+Package {
+    name: "greedy"
+    src: "."
+    caps: []
+}
