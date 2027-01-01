@@ -36,7 +36,7 @@ namespace q4kbench
 /// which is the one thing a vectorized walk must not "optimize" into byte order.
 @inline priv fn acc_lo(acc: simd<f32, 8>, b: [u8], qs: u64, x: [f32], xbase: u64,
                       sc: simd<f32, 8>, mn: simd<f32, 8>) -> simd<f32, 8> {
-    let mut v: simd<f32, 8> = acc
+    let v: simd<f32, 8> = acc
     for lane: u64 in 0..4u64 {
         let o: u64 = lane * 8u64
         let p: u64 = qs + o
@@ -54,7 +54,7 @@ namespace q4kbench
 /// activations sit 32 further along - the pair of calls below is what the format asks for.
 @inline priv fn acc_hi(acc: simd<f32, 8>, b: [u8], qs: u64, x: [f32], xbase: u64,
                       sc: simd<f32, 8>, mn: simd<f32, 8>) -> simd<f32, 8> {
-    let mut v: simd<f32, 8> = acc
+    let v: simd<f32, 8> = acc
     for lane: u64 in 0..4u64 {
         let o: u64 = lane * 8u64
         let p: u64 = qs + o
@@ -70,7 +70,7 @@ namespace q4kbench
 
 /// Dot of one packed q4_K row, eight weights at a time.
 priv fn dot_q4_k_row_vec(row: [u8], blocks: u64, x: [f32]) -> f32 {
-    let mut acc: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let acc: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
     for n: u64 in 0..blocks {
         let at: u64 = n * quant.Q4K_BLOCK_BYTES
         let b: [u8] = row[at..at + quant.Q4K_BLOCK_BYTES]
