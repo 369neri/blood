@@ -143,11 +143,35 @@ priv fn arch_key(suffix: str) -> str {
 }
 
 /// One expected tensor: name, dims, element type. Built from the card, checked against the table.
-priv struct Expect {
+///
+/// Public from 2027-01-01 for one reason: `pkg/seam` resolves a tensor name against this table rather
+/// than carrying its own copy of it. Two lists of the same promises drift, and the drift is invisible
+/// until a row of weights arrives from the wrong address.
+@derive(Eq, Show)
+pub struct Expect {
     pub name: str,
     pub dims: [u64; 4],
     pub n_dims: u64,
     pub elem_type: u32,
+}
+
+/// The promise for one tensor name, read from the card. `None` means this model family does not carry
+/// that tensor at all - which is how the seam tells "absent" from "present and refused".
+///
+/// `token_embd.weight` is answered here even though `model_card` validates it before the expectation
+/// list exists (its shape is where `vocab` comes from): a caller gathering a token's row needs the same
+/// single owner for its dims that every other tensor has.
+pub fn expectation(card: Card, name: str) -> Option[Expect] {
+    if name == EMB_TENSOR {
+        return .Some(expect(EMB_TENSOR.clone(), card.n_embd, card.vocab, T_F32))
+    }
+    let rows: Vec<Expect> = expectations(card.n_layer, card.n_embd, card.n_ff, card.kv_dim)
+    for i: u64 in 0u64..rows.len() {
+        if rows[i].name == name {
+            return .Some(rows[i])
+        }
+    }
+    return .None
 }
 
 priv fn expect(move name: str, d0: u64, d1: u64, elem_type: u32) -> Expect {

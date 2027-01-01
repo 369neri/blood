@@ -1,0 +1,246 @@
+/// The seam: an artifact's tensor table on one side, a graph that wants weights on the other.
+///
+/// Three packages already answer parts of this and none answers the middle. `pkg/gguf` parsed the file
+/// and knows where every tensor's bytes begin (`TensorInfo.offset`, `Info.data_offset`) and what a
+/// block of its tag weighs (`block_layout`). `pkg/decode` decided which tensors this model family
+/// promises, with what dims and what flavor. `pkg/quant` turns one packed unit into weights. What is
+/// left — and what this file owns — is the arithmetic that joins them: how many elements a tensor
+/// declares, how its elements split into rows, which row index exists, and which bytes in the file
+/// answer for that row. Get it wrong and nothing downstream notices: a wrong offset returns a vector
+/// of the right length, full of numbers, and the model runs.
+///
+/// What a caller may and may not do. Above the seam, a row is addressed by index (`row_weights(model,
+/// "blk.0.attn_q.weight", 17)`) and nothing else; the file's coordinates never cross this line. The
+/// address arithmetic itself lives in [[View.row_span]], once, and `seam_tests.blood` pins it against
+/// an independent rebasing of the table's own offset — so the claim under test is "the seam points
+/// where the table points", not "the seam returns something".
+///
+/// What it relies on, stated instead of re-checked. Two guarantees come from `pkg/gguf` and are not
+/// re-litigated here, because re-checking an invariant the parser already enforces produces a branch no
+/// artifact can reach — the pattern that left six model-card guards in the trail with nothing gating
+/// them (measured 2027-01-01; `ops/guard-sweep.sh` in the product repo deletes each guard and requires
+/// a test to redden):
+///
+///   * **a row is a whole number of blocks.** `read_tensor_desc` refuses any descriptor whose `ne[0]`
+///     is not a whole multiple of the tag's block element count, so `row_bytes` below is exact and
+///     never silently truncates. The test file pins that invariant across all twenty-six tensors of the
+///     accepted artifact instead of adding a branch for a file that cannot parse.
+///   * **an element count cannot wrap.** the same descriptor parse rejects any dimension that is zero or
+///     would push the running product past `MAX_TENSOR_ELEMS`, so the products below are plain `u64`
+///     multiplications.
+///
+/// Which arms here are gates and which are type necessities. `NotWhole`, `PayloadAbsent`, `Structure`,
+/// `Absent` and `RowRange` are decisions the package makes, and each owns a case in `seam_tests.blood`
+/// that reddens when the decision is deleted. `NoLayout`, and the mapping of a failed positional read
+/// onto `PayloadAbsent`, exist because the function must return something for a state the upstream
+/// parser already refuses; they are not gates and are not claimed as such. Where another package owns
+/// the reason, the reason is carried through unchanged rather than flattened into this package's
+/// vocabulary: `ModelOutcome.CardRefused` keeps `decode.CardRefusal`, `WeightsOutcome.NoRow` keeps
+/// `quant.RowRefusal`.
+namespace seam
+
+/// Why the seam produced no model, no view, or no row. One variant per question the caller can act on.
+@derive(Eq, Show)
+pub enum SeamRefusal {
+    /// The file is one part of a split artifact. Its bytes are readable and it is still not a model.
+    NotWhole,
+    /// The table is complete and the payload it declares is not in the file. Not "corrupt": a download
+    /// that stopped early and a file with a broken table need different answers.
+    PayloadAbsent,
+    /// `pkg/gguf` refused the structure for some other reason; see `Info.status`.
+    Structure,
+    /// No tensor by that name is promised by this model's card. A typo and a genuinely absent tensor
+    /// must not both answer as an empty vector, or an absent layer decodes as a zero-filled one.
+    Absent,
+    /// The row index is outside the tensor, or its address cannot be formed from the tensor's own
+    /// geometry. Refused rather than clamped: clamping is what a "forgiving" accessor reaches for, and
+    /// it turns an off-by-one into another tensor's weights.
+    RowRange,
+    /// No block geometry is known for the tag on this row. Not a gate - `pkg/gguf`'s descriptor parser
+    /// refuses such a tag before a table row exists - and named rather than mapped onto a lie.
+    NoLayout,
+}
+
+/// A model the seam can serve, or the reason it cannot.
+pub enum ModelOutcome {
+    Ok { model: Model },
+    Refused { why: SeamRefusal, key: str },
+    /// The artifact opened, its structure and payload are sound, and `pkg/decode` refused it. The
+    /// card's reason and key arrive unchanged: "this table is fine and this model is not what the
+    /// family promises" is actionable at `pkg/decode`, not here.
+    CardRefused { why: decode.CardRefusal, key: str },
+}
+
+/// One tensor's row, decoded, or the reason there is none.
+pub enum ViewOutcome {
+    Ok { view: View },
+    Refused { why: SeamRefusal, key: str },
+}
+
+pub enum WeightsOutcome {
+    Ok { weights: Vec<f32> },
+    Refused { why: SeamRefusal, key: str },
+    /// The bytes arrived and `pkg/quant` refused to decode them. Its reason, not a re-named one.
+    NoRow { why: quant.RowRefusal },
+}
+
+/// What the seam opened: the file, its card, and the loaded artifact the card was read from.
+///
+/// The path is kept because a row's bytes are read positionally, from the file, and not every row is
+/// in the loaded window (`LOAD_WINDOW_MIN` is a leading window, not the file).
+pub struct Model {
+    pub path: str,
+    pub card: decode.Card,
+    pub artifact: gguf.Artifact,
+}
+
+/// One tensor's extent and geometry, in file coordinates, computed from the table row and the tag's
+/// block layout.
+///
+/// A ggml tensor is column-major: `dims[0]` is the contiguous extent, so a "row" is a slab of
+/// `dims[0]` elements and the row count is the product of the remaining dimensions. That is what makes
+/// an embedding matrix addressable by token id (`[n_embd, vocab]` → `vocab` rows) and a weight matrix
+/// addressable by output unit — both without the caller touching an offset.
+pub struct View {
+    pub name: str,
+    pub dims: [u64; 4],
+    pub n_dims: u64,
+    pub elem_type: u32,
+    /// Product of the declared dimensions: how many weights this tensor holds.
+    pub elements: u64,
+    /// How many row slabs the tensor splits into (`1` for a vector).
+    pub rows: u64,
+    /// Elements per row: `dims[0]`.
+    pub row_elements: u64,
+    /// Bytes per row: whole blocks only, guaranteed by the parser's `ne[0]` rule.
+    pub row_bytes: u64,
+    pub block_elems: u64,
+    pub block_bytes: u64,
+    /// The tensor's declared payload length, straight from the table.
+    pub byte_len: u64,
+    /// Where those bytes begin in the file: the table offset rebased onto the data section.
+    pub data_offset: u64,
+}
+
+/// Opens a model through the seam: structure, payload verdict, then the card, in that order.
+///
+/// The payload verdict runs before the card on purpose. A file whose table is complete over a data
+/// section that stopped short is an operational fact the operator can fix (re-fetch the part), and
+/// reading the card first would report it as a model that promises the wrong things.
+pub fn open_model(path: str) -> ModelOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = gguf.load_artifact(path)?
+    if a.info.is_split() {
+        return .Refused { why: .NotWhole, key: path.clone() }
+    }
+    if !a.info.is_ok() {
+        // `load_artifact` reports a complete table over a short payload as `.TruncatedFile`; anything
+        // else it reports here is a structure problem, and the seam keeps those two answers apart.
+        let why: SeamRefusal = if a.info.status == .TruncatedFile { .PayloadAbsent } else { .Structure }
+        return .Refused { why: why, key: path.clone() }
+    }
+    match decode.model_card(a) {
+        .Ok { card } => .Ok { model: Model { path: path, card: card, artifact: a } },
+        .Refused { why, key } => .CardRefused { why: why, key: key },
+    }
+}
+
+/// The view for one named tensor: the card says what it promises, the table says where it is.
+pub fn view_for(m: Model, name: str) -> ViewOutcome {
+    let .Some(want) = decode.expectation(m.card, name) else {
+        return .Refused { why: .Absent, key: name.clone() }
+    }
+    let .Some(t) = gguf.find_tensor(m.artifact.view(), m.artifact.info, name) else {
+        return .Refused { why: .Absent, key: name.clone() }
+    }
+    let .Some(layout) = gguf.block_layout(t.elem_type) else {
+        return .Refused { why: .NoLayout, key: name.clone() }
+    }
+    // Element and row counts over the declared dims. Safe as plain multiplication: the descriptor
+    // parser rejects a zero dimension and one that would push the product past `MAX_TENSOR_ELEMS`.
+    let elements: u64 = tensor_elements(t.dims, t.n_dims.to_u64())
+    let rows: u64 = tail_product(t.dims, t.n_dims.to_u64())
+    let row_elements: u64 = t.dims[0u64]
+    // Exact by the parser's rule that `ne[0]` is a whole multiple of the block element count.
+    let row_bytes: u64 = (row_elements / layout.elements) * layout.bytes
+    return .Ok {
+        view: View {
+            name: want.name.clone(),
+            dims: t.dims,
+            n_dims: t.n_dims.to_u64(),
+            elem_type: t.elem_type,
+            elements: elements,
+            rows: rows,
+            row_elements: row_elements,
+            row_bytes: row_bytes,
+            block_elems: layout.elements,
+            block_bytes: layout.bytes,
+            byte_len: t.byte_len,
+            data_offset: m.artifact.info.data_offset + t.offset,
+        },
+    }
+}
+
+/// The whole tensor's extent, in file coordinates. Kept as `Option` so a span that cannot be formed is
+/// not handed back as a span of the wrong length.
+pub fn View.data_span(v: View) -> Option[gguf.Span] {
+    if v.byte_len > std.u64.MAX - v.data_offset {
+        return .None
+    }
+    return .Some(gguf.Span { offset: v.data_offset, len: v.byte_len })
+}
+
+/// The bytes of one row. This is the only place in the stack that turns a row index into an address,
+/// and the only place that decides it does not exist.
+pub fn View.row_span(v: View, row: u64) -> Option[gguf.Span] {
+    if row >= v.rows {
+        return .None
+    }
+    let stride: u64 = row * v.row_bytes
+    if stride / v.row_bytes != row {
+        return .None
+    }
+    if v.row_bytes > std.u64.MAX - (v.data_offset + stride) {
+        return .None
+    }
+    return .Some(gguf.Span { offset: v.data_offset + stride, len: v.row_bytes })
+}
+
+/// One row's weights: the row's bytes, read positionally from the file, handed to the block path
+/// `pkg/quant` already pins against the reference decoder.
+///
+/// Positional rather than from the loaded window because a real model's rows live past it. The payload
+/// verdict ran at open; a read that still comes back short is reported as the payload being absent,
+/// which is what it means at this point in the program.
+pub fn row_weights(m: Model, v: View, row: u64) -> WeightsOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(sp) = v.row_span(row) else {
+        return .Refused { why: .RowRange, key: v.name.clone() }
+    }
+    let bytes: std.bytes.Bytes = match m.artifact.read_span(m.path.clone(), sp)? {
+        .Ok { bytes } => bytes,
+        .Refused { why } => return .Refused { why: .PayloadAbsent, key: v.name.clone() },
+    }
+    let raw: [u8] = std.bytes.Bytes.view_of(bytes)
+    match quant.decode_row(v.elem_type, raw, v.row_elements) {
+        .Ok { weights } => .Ok { weights: weights },
+        .Refused { why } => .NoRow { why: why },
+    }
+}
+
+/// Product of every declared dimension - the tensor's element count.
+priv fn tensor_elements(dims: [u64; 4], n_dims: u64) -> u64 {
+    let prod: u64 = 1u64
+    for i: u64 in 0u64..n_dims {
+        prod = prod * dims[i]
+    }
+    return prod
+}
+
+/// Product of the dimensions above the contiguous one, which is the row count. A vector has no such
+/// dimensions and therefore exactly one row.
+priv fn tail_product(dims: [u64; 4], n_dims: u64) -> u64 {
+    let prod: u64 = 1u64
+    for i: u64 in 1u64..n_dims {
+        prod = prod * dims[i]
+    }
+    return prod
+}
