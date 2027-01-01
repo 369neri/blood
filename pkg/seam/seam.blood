@@ -139,7 +139,7 @@ pub fn open_model(path: str) -> ModelOutcome needs { std.sys.Fs } fails { std.sy
         return .Refused { why: why, key: path.clone() }
     }
     match decode.model_card(a) {
-        .Ok { card } => .Ok { model: Model { path: path, card: card, artifact: a } },
+        .Ok { card } => .Ok { model: Model { path: path.clone(), card: card, artifact: a } },
         .Refused { why, key } => .CardRefused { why: why, key: key },
     }
 }

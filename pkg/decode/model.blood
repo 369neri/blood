@@ -168,7 +168,14 @@ pub fn expectation(card: Card, name: str) -> Option<Expect> {
     let rows: Vec<Expect> = expectations(card.n_layer, card.n_embd, card.n_ff, card.kv_dim)
     for i: u64 in 0u64..rows.len() {
         if rows[i].name == name {
-            return .Some(rows[i])
+            // Rebuilt rather than handed out: indexing a local `Vec` borrows it, and an `Expect` that
+            // points into a vector about to go out of scope is exactly the escape the checker stops.
+            return .Some(Expect {
+                name: rows[i].name.clone(),
+                dims: rows[i].dims,
+                n_dims: rows[i].n_dims,
+                elem_type: rows[i].elem_type,
+            })
         }
     }
     return .None
