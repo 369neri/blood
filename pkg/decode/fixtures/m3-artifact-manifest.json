@@ -1,0 +1,2588 @@
+{
+  "arch": "qwen2",
+  "artifacts": [
+    {
+      "alignment": 32,
+      "bytes": 740352,
+      "data_offset": 2048,
+      "defect": null,
+      "dims": {
+        "block_count": 2,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 64
+      },
+      "file": "m3-tiny.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "88f374de771d95e4480f645dd687c7250250b0884c34cc308c42543501ede969",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 65536,
+          "dims": [
+            256,
+            64
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 65536
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 66560
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 67584
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 104448
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 105472
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 123904
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 124416
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 142848
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 143360
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 180224
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 181248
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 254976
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 328704
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.1.attn_norm.weight",
+          "offset": 402432
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.1.attn_q.weight",
+          "offset": 403456
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.1.attn_q.bias",
+          "offset": 440320
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.1.attn_k.weight",
+          "offset": 441344
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.1.attn_k.bias",
+          "offset": 459776
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.1.attn_v.weight",
+          "offset": 460288
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.1.attn_v.bias",
+          "offset": 478720
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.1.attn_output.weight",
+          "offset": 479232
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.1.ffn_norm.weight",
+          "offset": 516096
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.1.ffn_gate.weight",
+          "offset": 517120
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.1.ffn_up.weight",
+          "offset": 590848
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.1.ffn_down.weight",
+          "offset": 664576
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 345440,
+      "data_offset": 1376,
+      "defect": "blk.0.attn_k.weight dims disagree with head_count_kv * head_dim",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-broken-shape.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "4070ff29a974be14e3abfdfd2cdb67dc6ef709272964ce4f121575679a7931fb",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 55296
+        },
+        {
+          "byte_len": 9216,
+          "dims": [
+            256,
+            64
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 56320
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 65536
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 66048
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 84480
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 84992
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 121856
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 122880
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 196608
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 270336
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 353568,
+      "data_offset": 1312,
+      "defect": "blk.0.ffn_norm.weight promised by block_count, absent from the table",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-broken-missing.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "d42a085cea4defdf4d8d782fe992c741fe28b28277afd70a4633617052be0c84",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 55296
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 56320
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 74752
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 75264
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 93696
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 94208
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 131072
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 204800
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 278528
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 690624,
+      "data_offset": 1984,
+      "defect": "blk.1.attn_v.bias promised by block_count=2, absent from the table",
+      "dims": {
+        "block_count": 2,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-missing-deep.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "2347f579a66a2ba9e7f5619d0e93699b7af9185b0550971bc0c9566d1247dda8",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 55296
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 56320
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 74752
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 75264
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 93696
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 94208
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 131072
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 132096
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 205824
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 279552
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.1.attn_norm.weight",
+          "offset": 353280
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.1.attn_q.weight",
+          "offset": 354304
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.1.attn_q.bias",
+          "offset": 391168
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.1.attn_k.weight",
+          "offset": 392192
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.1.attn_k.bias",
+          "offset": 410624
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.1.attn_v.weight",
+          "offset": 411136
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.1.attn_output.weight",
+          "offset": 429568
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.1.ffn_norm.weight",
+          "offset": 466432
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.1.ffn_gate.weight",
+          "offset": 467456
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.1.ffn_up.weight",
+          "offset": 541184
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.1.ffn_down.weight",
+          "offset": 614912
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 579936,
+      "data_offset": 1376,
+      "defect": "blk.0.attn_q.weight carries f32 where the q4_K flavor promises q4_K",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-bad-type.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "90fcd3988526bdd05ff436749f344aaeaf67135a29d9b0fa9deb387c5cb2a158",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 262144,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 280576
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 281600
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 300032
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 300544
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 318976
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 319488
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 356352
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 357376
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 431104
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 504832
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 340576,
+      "data_offset": 1376,
+      "defect": "token_embd.weight carries q4_K; its type decides the vocabulary count",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-embd-type.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "1aa18eb2efaba295f726fb5667a42a5cf325e63be840bb70e5b3e8a8af1ea2ca",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 2304,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 12,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 2304
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 3328
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 4352
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 41216
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 42240
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 60672
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 61184
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 79616
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 80128
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 116992
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 118016
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 191744
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 265472
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 346464,
+      "data_offset": 1376,
+      "defect": "token_embd.weight ne0 is 128, not embedding_length (256)",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-embd-shape.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "09ab72a3a2f273ee3b30176edfae6f5315ed404cc52b505a253e3dd25842588b",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 8192,
+          "dims": [
+            128,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 8192
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 9216
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 10240
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 47104
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 48128
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 66560
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 67072
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 85504
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 86016
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 122880
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 123904
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 197632
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 271360
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 354656,
+      "data_offset": 1376,
+      "defect": "output_norm.weight is declared 2-D [256,1] where the card promises 1-D [256]",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-norm-rank.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "0e5463ab8711f5250dfd775f2feef934425ee1c94e42de962ffd0ac4d0191f9a",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256,
+            1
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 55296
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 56320
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 74752
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 75264
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 93696
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 94208
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 131072
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 132096
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 205824
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 279552
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 354592,
+      "data_offset": 1312,
+      "defect": "qwen2.feed_forward_length is absent",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-missing-key.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "0dd803482ed6d2d5478c913fe427e28cb70e0341460cab18f1f6aa5b2a8b7557",
+      "synthetic": true,
+      "table_offset": 523,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 55296
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 56320
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 74752
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 75264
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 93696
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 94208
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 131072
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 132096
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 205824
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 279552
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 354656,
+      "data_offset": 1376,
+      "defect": "qwen2.rope.freq_base is present as u32, not f32",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-mistyped-key.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "124242a0227b3a3bfc9da6fc440b623164285f49a45dad1a815b7b94125ea537",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 55296
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 56320
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 74752
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 75264
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 93696
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 94208
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 131072
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 132096
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 205824
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 279552
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 354656,
+      "data_offset": 1376,
+      "defect": "qwen2.block_count is present as a string, not u32",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-mistyped-count.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "1a30a0183eccdd2fbe5399667cba5c85ed467c3a56673af95111c5c3f3d80f79",
+      "synthetic": true,
+      "table_offset": 571,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 55296
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 56320
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 74752
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 75264
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 93696
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 94208
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 131072
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 132096
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 205824
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 279552
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 354656,
+      "data_offset": 1376,
+      "defect": "attention.layer_norm_rms_epsilon is 0, outside (0,1)",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-zero-eps.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "1774c8d0f2af0286f696bbfd5e07f3180f2b56d3d18f94733eb1e045c5f6cfe3",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 55296
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 56320
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 74752
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 75264
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 93696
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 94208
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 131072
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 132096
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 205824
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 279552
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 354656,
+      "data_offset": 1376,
+      "defect": "rope.freq_base is 1, not above 1",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-bad-rope.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "d6ac2bf1ea18998b9fa7a1a212696a7ca47a79c83872aa3c3bd9976ef3cb1574",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 55296
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 56320
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 74752
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 75264
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 93696
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 94208
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 131072
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 132096
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 205824
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 279552
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 354656,
+      "data_offset": 1376,
+      "defect": "embedding_length 256 is not a multiple of head_count 5",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-headsplit.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "74d60e322bc328a723234079db4303c2bcd29792267430d496ce556646df3d66",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 55296
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 56320
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 74752
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 75264
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 93696
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 94208
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 131072
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 132096
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 205824
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 279552
+        }
+      ]
+    },
+    {
+      "alignment": 32,
+      "bytes": 354656,
+      "data_offset": 1376,
+      "defect": "head_count 4 is not a multiple of head_count_kv 3",
+      "dims": {
+        "block_count": 1,
+        "context_length": 256,
+        "embedding_length": 256,
+        "feed_forward_length": 512,
+        "head_count": 4,
+        "head_count_kv": 2,
+        "kv_dim": 128,
+        "vocab": 16
+      },
+      "file": "m3-tiny-kvsplit.gguf",
+      "model": "KVPIN-m3-synthetic-plumbing",
+      "seed": 20261231,
+      "sha256": "4605171c669418053e84dd5a7d164a85d0bf3f75d133094156606af62aef2d57",
+      "synthetic": true,
+      "table_offset": 564,
+      "tensors": [
+        {
+          "byte_len": 16384,
+          "dims": [
+            256,
+            16
+          ],
+          "elem_type": 0,
+          "name": "token_embd.weight",
+          "offset": 0
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "output_norm.weight",
+          "offset": 16384
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_norm.weight",
+          "offset": 17408
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_q.weight",
+          "offset": 18432
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_q.bias",
+          "offset": 55296
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_k.weight",
+          "offset": 56320
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_k.bias",
+          "offset": 74752
+        },
+        {
+          "byte_len": 18432,
+          "dims": [
+            256,
+            128
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_v.weight",
+          "offset": 75264
+        },
+        {
+          "byte_len": 512,
+          "dims": [
+            128
+          ],
+          "elem_type": 0,
+          "name": "blk.0.attn_v.bias",
+          "offset": 93696
+        },
+        {
+          "byte_len": 36864,
+          "dims": [
+            256,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.attn_output.weight",
+          "offset": 94208
+        },
+        {
+          "byte_len": 1024,
+          "dims": [
+            256
+          ],
+          "elem_type": 0,
+          "name": "blk.0.ffn_norm.weight",
+          "offset": 131072
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_gate.weight",
+          "offset": 132096
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            256,
+            512
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_up.weight",
+          "offset": 205824
+        },
+        {
+          "byte_len": 73728,
+          "dims": [
+            512,
+            256
+          ],
+          "elem_type": 12,
+          "name": "blk.0.ffn_down.weight",
+          "offset": 279552
+        }
+      ]
+    }
+  ]
+}

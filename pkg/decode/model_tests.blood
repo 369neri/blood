@@ -1,19 +1,27 @@
 /// The model card, pinned against tracked synthetic artifacts.
 ///
-/// The fixtures were cut by the product repo's M3 artifact tooling (fixed seed; the expected values
-/// below are that tooling's own manifest, not numbers read back out of the reader). Named as a gap on
-/// both sides: that generator is not committed anywhere the trail can reach, so these bytes are not
-/// reproducible from either repo yet — the fixtures are tracked, the recipe is not.
+/// The fixtures were cut by the product repo's M3 artifact tooling: `ops/m3-artifact.py` (fixed seed
+/// 20261231; run `python ops/m3-artifact.py <outdir>`, and it refuses its own output if any `q4_K`
+/// block carries a non-finite scale). The expected values below are that tooling's manifest, not
+/// numbers read back out of the reader, and that manifest is tracked here beside the bytes it
+/// describes (`fixtures/m3-artifact-manifest.json`: file, sha256, dims, and the rule each negative
+/// fixture violates). Rerunning the tool at this commit reproduces every fixture byte-for-byte —
+/// recorded in the slice's receipt, and the reason the earlier "tracked bytes, untracked recipe" gap
+/// is closed.
 ///
 /// Why synthetic: there is no small model artifact anywhere in the trail — what the model store holds
 /// is far larger, and its paths and sizes live in the private profile, never here — and M3's first
 /// requirement is an artifact whose metadata and tensor table are *known*, so a wrong card is a wrong
 /// assertion rather than a mystery. Real weights remain an open owner decision (milestone table: M3).
 ///
-/// The refusals matter more than the acceptance: an artifact that lies about a tensor's shape, or is
-/// missing a tensor its metadata promises, must be refused by name. A card that quietly decoded a
-/// 1-layer file as a 2-layer model would produce a decode step reading past the table — the same class
-/// of defect M1 paid for with `Status.SplitArtifact`.
+/// The refusals matter more than the acceptance, and every rule this file claims owns a fixture that
+/// violates exactly that rule. That is deliberate: measured 2027-01-01, six of the card's guards could
+/// be deleted one at a time on the lane and this suite stayed green, because only two refusal paths
+/// had files behind them. A rule with no violating file in the tree is a comment about the card, not a
+/// gate on it.
+///
+/// Why each negative is one defect and not several: first refusal wins in `model_card`, so a file that
+/// breaks two rules pins neither.
 namespace decode
 
 priv const FX: str = "pkg/decode/fixtures/"
@@ -29,6 +37,20 @@ priv fn card_of(path: str) -> CardOutcome needs { std.sys.Fs } fails { std.sys.I
 priv fn card_raw(path: str) -> CardOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
     let a = gguf.load_artifact(path)?
     return model_card(a)
+}
+
+/// Pins one rule to one file: the artifact must load at L1 and be refused by the card, for the named
+/// reason, naming the key or tensor that caused it. `card_of` rather than `card_raw` is part of the
+/// assertion — these files are structurally valid GGUFs, so the refusal belongs to this package and
+/// blaming `pkg/gguf` for them would hide the rule under test.
+priv fn expect_refused(path: str, want: CardRefusal, want_key: str) -> () needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    match card_of(path)? {
+        .Ok { card: c } => std.r#test.fail_msg("${path}: expected ${std.text.show(want)} at ${want_key}, got a card (${c.n_layer} layers, ${c.tensor_count} tensors)"),
+        .Refused { why: w, key: k } => {
+            assert w == want
+            assert k == want_key
+        }
+    }
 }
 
 test "the card reads a whole qwen2 artifact: metadata, head split, and 26 tensors" {
@@ -103,5 +125,73 @@ test "a foreign architecture and a split part are both refused before any tensor
             .Ok { card: c } => std.r#test.fail_msg("a split part reached a card: ${c.n_embd} wide"),
             .Refused { why: w, key: _ } => assert w == .SplitArtifact,
         }
+    }
+}
+
+test "a tensor whose element type is not the flavor this card serves is refused by tensor name" {
+    provide { std.sys.SystemFs } {
+        // `attn_q` as f32: legal GGUF, wrong for a card that serves the q4_K flavor — and the rule the
+        // deleted `check_tensor` type test let through, because both counters in `Card` still added up.
+        expect_refused("${FX}m3-tiny-bad-type.gguf", .WrongTensorType, "blk.0.attn_q.weight")?
+        // The embedding matrix is checked earlier, and for a different reason: its type is what decides
+        // whether `vocab` means anything at all.
+        expect_refused("${FX}m3-tiny-embd-type.gguf", .WrongTensorType, "token_embd.weight")?
+    }
+}
+
+test "the embedding matrix must be 2-D with ne0 equal to embedding_length" {
+    provide { std.sys.SystemFs } {
+        // ne0 128 where embedding_length says 256. Read as-is, `vocab` would come out of a matrix that
+        // does not exist and every later shape in the executor would be derived from it.
+        expect_refused("${FX}m3-tiny-embd-shape.gguf", .WrongTensorShape, "token_embd.weight")?
+    }
+}
+
+test "a tensor declared with the wrong rank is refused, not padded into agreement" {
+    provide { std.sys.SystemFs } {
+        // GGUF pads trailing dims with 1, so comparing values cannot see a rank mismatch: `output_norm
+        // .weight` as [256,1] matches the promised [256] element for element. Measured on the lane:
+        // deleting the rank rule left every other fixture still refused, for the same reason and under
+        // the same key, so this file is the only one that separates the two rules.
+        expect_refused("${FX}m3-tiny-norm-rank.gguf", .WrongTensorShape, "output_norm.weight")?
+    }
+}
+
+test "a required key that is absent is refused as MissingKey, and one of the wrong type as WrongKeyType" {
+    provide { std.sys.SystemFs } {
+        // "Missing" and "mistyped" are different operator questions, which is why `find_kv` is used
+        // here instead of `pkg/gguf`'s getters (they collapse both into `None`).
+        expect_refused("${FX}m3-tiny-missing-key.gguf", .MissingKey, "qwen2.feed_forward_length")?
+        expect_refused("${FX}m3-tiny-mistyped-key.gguf", .WrongKeyType, "qwen2.rope.freq_base")?
+        // The same rule on the u32 side: without this line, `meta_u32`'s mistyped branch is a comment.
+        expect_refused("${FX}m3-tiny-mistyped-count.gguf", .WrongKeyType, "qwen2.block_count")?
+    }
+}
+
+test "epsilon and rope base outside their ranges are refused, not clamped" {
+    provide { std.sys.SystemFs } {
+        // eps 0 turns rms_norm into a divide-by-zero on an all-zero row; rope base 1 makes every angle
+        // degenerate. Both are values a hand-edited artifact really carries.
+        expect_refused("${FX}m3-tiny-zero-eps.gguf", .BadEpsilon, "qwen2.attention.layer_norm_rms_epsilon")?
+        expect_refused("${FX}m3-tiny-bad-rope.gguf", .BadRope, "qwen2.rope.freq_base")?
+    }
+}
+
+test "a head split with no integer head dim is refused by the key that broke it" {
+    provide { std.sys.SystemFs } {
+        // 256 wide with 5 heads, and 4 query heads with 3 kv heads. The key names which of the two
+        // rules failed, so the operator edits the right line.
+        expect_refused("${FX}m3-tiny-headsplit.gguf", .BadHeadSplit, "qwen2.attention.head_count")?
+        expect_refused("${FX}m3-tiny-kvsplit.gguf", .BadHeadSplit, "qwen2.attention.head_count_kv")?
+    }
+}
+
+test "a promised tensor missing from a later layer is refused by name" {
+    provide { std.sys.SystemFs } {
+        // `block_count = 2` and no `blk.1.attn_v.bias`. The existing missing-tensor fixture is a
+        // one-layer file, so it cannot reach this rule: a loop that stopped after the first layer, or
+        // built its expectations from the table instead of the metadata, passes that fixture and
+        // decodes a truncated model.
+        expect_refused("${FX}m3-tiny-missing-deep.gguf", .MissingTensor, "blk.1.attn_v.bias")?
     }
 }
