@@ -1,0 +1,283 @@
+/// The workspace: one budget, typed slots, and the shape/fit refusals that decide whether a model can
+/// run here at all.
+///
+/// The failure this file exists to prevent is the one that never prints. A workspace that grows when
+/// asked turns "this artifact does not fit this box" into an allocation failure several layers deep,
+/// long after the artifact's name and the requested shape were last in scope; a workspace that pads or
+/// truncates a row to the slot it was handed returns a tensor of the right length holding the wrong
+/// numbers, which is `pkg/seam`'s wrong-offset failure moved one level up. Both answer with numbers, so
+/// the only honest fix is to refuse *before* any number moves, with the figures the caller needs to act
+/// on: what it wanted, what the budget has left, what the slot's extent was, what arrived.
+///
+/// Six decisions, each owning a named case in `tensor_tests.blood` and each broken in turn by
+/// `ops/tensor-guard-sweep.py` in the product repo (a refusal rule no case can break is a comment, not
+/// a gate — measured 2027-01-01, when six model-card guards were deleted on the build lane and
+/// `pkg/decode` stayed green; `ops/guard-sweep.sh` exists because of it):
+///
+///   1. **rank is 1..=4.** A zero-rank request answers "extent 1" in the naive reading, which gives the
+///      caller a slot that passes every later shape check while holding nothing the model asked for.
+///      `pkg/gguf` refuses a zero dimension in a table row; a workspace that accepts one here would be
+///      disagreeing with the only upstream that has checked it.
+///   2. **a zero dimension refuses.** An extent of 0 makes every subsequent extent comparison vacuously
+///      true, and an op over an empty tensor looks like a zero-filled one.
+///   3. **the dims product is guarded, never allowed to wrap.** A wrapping product comes back small (or
+///      zero), which is a perfectly legal extent for the budget check, so the caller gets a slot far
+///      smaller than the tensor it asked for. Guarded by division before the budget is consulted.
+///   4. **the capacity is a ceiling, not a hint.** `alloc` never grows the pool past it and refuses
+///      `NoRoom { wanted, remaining }` instead. That refusal is where "this flavor does not fit this
+///      device class" is decided, which the plan's per-device KPI (row 20) eventually reads.
+///   5. **a store whose length is not the slot's extent changes nothing.** The forgiving version copies
+///      what fits and leaves the tail as it was — a row that is half one tensor and half the last thing
+///      written there.
+///   6. **`retire` invalidates every handle and rewinds the budget; `alloc` zero-fills.** A decode loop
+///      retires a whole round at a time (that is the lifetime activations actually have), so a stale
+///      handle must refuse rather than read the previous token's numbers into the next token's layer —
+///      and because the pool's bytes are deliberately kept (a loop must not reallocate per token), the
+///      zero-fill is the only thing between a fresh slot and the last token's activations.
+///
+/// Why `std.arena` and not a table of our own. The dense typed-id table already has an owner
+/// (`std.arena.Arena<Id, T>` with the `Ordinal` derive), and a second implementation of it would be a
+/// second owner of one behavior — the pattern this trail refuses. What `std.arena` cannot express is
+/// the point of this package: it has no notion of an extent, a budget, or fit, and its `at` **traps**
+/// out of range rather than refusing (measured in `std/arena_tests.blood`, "trap cleanly out of range").
+/// So every read here checks liveness first and answers with a refusal; `at` is never reached on an id
+/// that was not just checked.
+///
+/// What is deliberately absent, stated rather than discovered later. **Weights do not enter the pool**
+/// — the shipping kernel walks packed rows (row 19), and a slot for a weight tensor is the second copy
+/// the Q4_K flavor exists to refuse; the pool holds activations and, later, the KV cache. **No
+/// per-slot free** — retirement is by round. **No zero-copy slot view yet** — `store` copies in and
+/// `row_of` copies out, which is a real cost recorded as an open API question in `ENGINE-PLAN.md`
+/// action 5, not a claim that it is free. **No op and no layout** — row 21's deferred repack decision
+/// needs a consumer that exists; `extent` is the number that decision will have to respect.
+namespace tensor
+
+/// The largest rank a slot may declare: a ggml tensor carries its dims in a 4-slot array, so a larger
+/// rank is a table read wrong, not a tensor bigger than this one.
+pub const MAX_RANK: u64 = 4u64
+
+/// A live slot handle. `u64` rather than the `u32` most typed ids in the tree use: the bound here is the
+/// number of slots, and a workspace is never going to hold four billion of them — but the `u32` form
+/// reaches a *narrowing* helper whose `requires` turns a silly capacity into a trap, and a trap where a
+/// refusal was available is a defect. So the id carries the ordinal it was given, unwrapped.
+@derive(Copy, Eq, Ord, Hash, Show, Default, std.arena.Ordinal)
+pub struct SlotId {
+    priv raw: u64 = 0
+}
+
+pub fn SlotId.of(value: u64) -> SlotId {
+    SlotId { raw: value }
+}
+
+pub fn SlotId.index(id: SlotId) -> u64 {
+    id.raw
+}
+
+/// Why a shape or a store was refused. Only the arms the caller cannot reconstruct from the outcome's
+/// own numbers live here; `NoRoom` and `WrongExtent` carry their figures directly instead.
+@derive(Eq, Show)
+pub enum TensorRefusal {
+    /// `n_dims` was 0 or above `MAX_RANK`.
+    BadRank,
+    /// A declared dimension was 0, so the extent would be 0.
+    EmptyExtent,
+    /// The declared dims multiply past `std.u64.MAX`.
+    DimsOverflow,
+}
+
+/// A slot's shape, its element count, and where its elements sit in the pool.
+pub struct Tensor {
+    pub name: str,
+    pub dims: [u64; 4],
+    pub n_dims: u64,
+    /// Product of the declared dims: how many f32 this slot owns.
+    pub extent: u64,
+    /// Offset of this slot's first element inside the workspace pool.
+    pub base: u64,
+}
+
+/// One decode round's element storage: a budget in f32 elements, the pool, and the live slot table.
+///
+/// The fields are private on purpose: the invariant every refusal rests on is `cursor <= capacity`, and
+/// a public field would let a caller move the cursor past the ceiling and make the ceiling decorative.
+/// `with_capacity` is the only way in.
+pub struct Workspace {
+    /// Ceiling in f32 elements, chosen by the caller from the device class — never grown by this file.
+    pub capacity: u64,
+    priv pool: Vec<f32>,
+    /// Where the next slot's elements begin. `retire` rewinds it; `alloc` never pushes it past `capacity`.
+    priv cursor: u64,
+    priv live: std.arena.Arena<SlotId, Tensor>,
+}
+
+/// A new workspace with `capacity` f32 elements of room and no slots.
+pub fn with_capacity(capacity: u64) -> Workspace {
+    return Workspace {
+        capacity: capacity,
+        pool: Vec.new(),
+        cursor: 0u64,
+        live: std.arena.Arena.new<SlotId, Tensor>(),
+    }
+}
+
+/// Elements the pool has committed to slots in this round.
+pub fn Workspace.used(w: Workspace) -> u64 {
+    return w.cursor
+}
+
+/// Elements left before the ceiling. `used + free == capacity` always, because a refusal never moves the
+/// cursor and the cursor never passes the ceiling.
+pub fn Workspace.free(w: Workspace) -> u64 {
+    return w.capacity - w.cursor
+}
+
+/// How many slots are live in this round.
+pub fn Workspace.alive(w: Workspace) -> u64 {
+    return w.live.len()
+}
+
+/// The outcome of a shape request.
+pub enum AllocOutcome {
+    Ok { slot: SlotId },
+    /// The shape cannot give an extent at all. The name, dims and rank come back so the caller can say
+    /// *which* tensor it asked for and what the table declared.
+    BadDims { name: str, dims: [u64; 4], n_dims: u64, why: TensorRefusal },
+    /// The shape is well-formed and does not fit. `wanted` and `remaining` are the two numbers that
+    /// decide the operator's next move: shorter context, a smaller flavor, or a bigger box.
+    NoRoom { name: str, wanted: u64, remaining: u64 },
+}
+
+/// The outcome of a store.
+pub enum StoreOutcome {
+    Ok { written: u64 },
+    /// The handle does not name a live slot - never allocated, or retired with the round it came from.
+    Retired { index: u64 },
+    /// The values were not the slot's extent. Nothing in the slot changed.
+    WrongExtent { name: str, expected: u64, got: u64 },
+}
+
+/// The outcome of a slot lookup.
+pub enum SlotOutcome {
+    Ok { tensor: Tensor },
+    Retired { index: u64 },
+}
+
+/// The outcome of reading a slot back.
+pub enum RowOutcome {
+    Ok { values: Vec<f32> },
+    Retired { index: u64 },
+}
+
+/// Element count for a declared shape, or the reason the shape has none.
+///
+/// Guarded by division rather than by checking the product afterwards: a product that has already
+/// wrapped cannot be recognized as wrapped, which is the whole defect this function exists to close.
+priv enum Extent {
+    Good { elements: u64 },
+    Bad { why: TensorRefusal },
+}
+
+priv fn extent_of(dims: [u64; 4], n_dims: u64) -> Extent {
+    if n_dims == 0u64 || n_dims > MAX_RANK {
+        return .Bad { why: .BadRank }
+    }
+    let prod: u64 = 1u64
+    for i: u64 in 0u64..n_dims {
+        let d: u64 = dims[i]
+        if d == 0u64 {
+            return .Bad { why: .EmptyExtent }
+        }
+        if prod > std.u64.MAX / d {
+            return .Bad { why: .DimsOverflow }
+        }
+        prod = prod * d
+    }
+    return .Good { elements: prod }
+}
+
+/// Reserve a slot for a declared shape.
+///
+/// Order of the checks is a decision: the shape is validated before the budget, so a request that
+/// cannot have an extent is reported as a broken table row rather than as a fit problem the operator
+/// could solve by buying memory. A refusal never touches the pool or the cursor.
+pub fn alloc(mut w: Workspace, name: str, dims: [u64; 4], n_dims: u64) -> AllocOutcome {
+    let ext = extent_of(dims, n_dims)
+    let want: u64 = match ext {
+        .Good { elements } => elements,
+        .Bad { why } => return .BadDims { name: name.clone(), dims: dims, n_dims: n_dims, why: why },
+    }
+    let left: u64 = w.free()
+    if want > left {
+        return .NoRoom { name: name.clone(), wanted: want, remaining: left }
+    }
+    let base: u64 = w.cursor
+    // Decision 6: a fresh slot reads as zeros. The pool keeps its bytes across a retire, so without
+    // this the next token's activations start as the previous token's.
+    while w.pool.len() < base + want {
+        w.pool.push(0.0f32)
+    }
+    for i: u64 in 0u64..want {
+        w.pool[base + i] = 0.0f32
+    }
+    w.cursor = base + want
+    let id: SlotId = w.live.alloc(Tensor {
+        name: name.clone(),
+        dims: dims,
+        n_dims: n_dims,
+        extent: want,
+        base: base,
+    })
+    return .Ok { slot: id }
+}
+
+/// The live slot behind a handle, refusing rather than trapping: `Arena.at` aborts on an out-of-range
+/// id, and an executor that retired a round would crash inside a layer instead of naming the handle.
+pub fn slot_of(w: Workspace, id: SlotId) -> SlotOutcome {
+    if !w.live.contains(id) {
+        return .Retired { index: id.index() }
+    }
+    return .Ok { tensor: w.live.at(id) }
+}
+
+/// Write a row of f32 into a slot.
+pub fn store(mut w: Workspace, id: SlotId, values: [f32]) -> StoreOutcome {
+    // Liveness first: an extent mismatch on a dead handle is not the interesting fact about it, and
+    // answering WrongExtent here would imply the slot is still writable.
+    if !w.live.contains(id) {
+        return .Retired { index: id.index() }
+    }
+    let t: Tensor = w.live.at(id)
+    if values.len() != t.extent {
+        return .WrongExtent { name: t.name.clone(), expected: t.extent, got: values.len() }
+    }
+    for i: u64 in 0u64..t.extent {
+        w.pool[t.base + i] = values[i]
+    }
+    return .Ok { written: t.extent }
+}
+
+/// Read a slot back. This copies; the zero-copy view form is the open API question named in
+/// `ENGINE-PLAN.md` action 5, not a decision this file has made.
+pub fn row_of(w: Workspace, id: SlotId) -> RowOutcome {
+    if !w.live.contains(id) {
+        return .Retired { index: id.index() }
+    }
+    let t: Tensor = w.live.at(id)
+    let out: Vec<f32> = Vec.with_capacity(t.extent)
+    for i: u64 in 0u64..t.extent {
+        out.push(w.pool[t.base + i])
+    }
+    return .Ok { values: out }
+}
+
+/// End the round: every handle from it stops resolving and the whole budget is free again.
+///
+/// The pool's bytes are kept (a decode loop retires once per token and must not reallocate per token);
+/// the next `alloc` zero-fills, which is decision 6's other half. Returns how many slots were retired,
+/// so a caller can assert the round it thought it was finishing.
+pub fn retire(mut w: Workspace) -> u64 {
+    let n: u64 = w.live.len()
+    w.live.clear()
+    w.cursor = 0u64
+    return n
+}
