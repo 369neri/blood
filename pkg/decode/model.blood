@@ -1,0 +1,331 @@
+/// The model card: what a GGUF artifact *claims to be*, reduced to the numbers a decode step needs,
+/// or a named refusal.
+///
+/// This is the seam between L1 (artifact) and L3 (graph executor). Everything above it wants small
+/// typed numbers (`n_embd`, `kv_dim`, where the `q4_K` tensors are); everything below it reads bytes.
+/// In between sit the mistakes that would otherwise be silent, and this file owns exactly those:
+///
+///   * **an artifact that `pkg/gguf` already refused is not a model.** The card never re-parses; it
+///     declines and says so. A part of a split artifact is refused here too, a second time, because a
+///     caller that reached this far has decided to load a model and the split rule is the one M1 paid
+///     for (`Status.SplitArtifact`, plan M1).
+///   * **metadata the architecture needs must be present *and* of the right type.** "Missing" and
+///     "mistyped" are different operator questions, so they are different refusals. `pkg/gguf`'s
+///     getters collapse both into `None`; `find_kv` is used to keep them apart.
+///   * **the vocabulary comes from the embedding tensor, not from a metadata key.** `qwen2.vocab` is
+///     not a key real qwen2 artifacts write; the count is the outer dimension of
+///     `token_embd.weight`. Reading it from the table means a real file loads and an embedding matrix
+///     that disagrees with `embedding_length` is refused by tensor name. (This was paid for: an
+///     earlier card required `qwen2.vocab` and refused every artifact that was not synthetic.)
+///   * **the tensor table must match the metadata.** `head_count * head_dim == embedding_length`,
+///     `kv_dim == head_count_kv * head_dim`, and every tensor the metadata promises exists with the
+///     dims and the element type that implies. A file that declares 2 blocks and carries one layer's
+///     weights is refused, not decoded short.
+///
+/// What is deliberately NOT here: no `str` from the artifact is stored in `Card`. The card outlives the
+/// artifact window, and a `str` indexing into a dropped buffer is a bug that shows up far from its
+/// cause; the architecture is checked and then dropped. And no tensor *payload* is read here - only
+/// names, dims and type tags, so the card costs a table walk, not a model load.
+namespace decode
+
+/// The only architecture this card reads today. Every other value is refused by name, because an
+/// unrecognised architecture means "we have not wired this model family", never "the file is broken".
+pub const ARCH: str = "qwen2"
+
+/// The tensor that carries the vocabulary count. Named once, because the card reads its shape before
+/// it can state any expectation that depends on `vocab`.
+pub const EMB_TENSOR: str = "token_embd.weight"
+
+/// ggml element type tags, taken from `pkg/quant` so the two tables cannot drift apart.
+priv const T_F32: u32 = quant.GGML_TYPE_F32
+priv const T_Q4_K: u32 = quant.GGML_TYPE_Q4_K
+
+/// Why there is no card. One variant per question the operator can act on.
+@derive(Eq, Show)
+pub enum CardRefusal {
+    /// `pkg/gguf` refused the structure. Nothing to read; see `Info.status`.
+    Structure,
+    /// The artifact is one part of a split set: not a whole model (plan M1's defect class).
+    SplitArtifact,
+    /// `general.architecture` is absent or not `qwen2`. `key` carries the key that decided it.
+    UnsupportedArch,
+    /// A key the architecture requires is absent. `key` names it.
+    MissingKey,
+    /// A required key is present but not of the type the card reads. `key` names it.
+    WrongKeyType,
+    /// `embedding_length` is not a whole multiple of `attention.head_count`, so no integer head dim.
+    BadHeadSplit,
+    /// `attention.layer_norm_rms_epsilon` is not a finite positive number below 1.
+    BadEpsilon,
+    /// `rope.freq_base` is not above 1, which would make every rope angle degenerate.
+    BadRope,
+    /// The metadata promises a tensor the table does not carry. `key` names it.
+    MissingTensor,
+    /// A tensor's dims disagree with the metadata. `key` names it.
+    WrongTensorShape,
+    /// A tensor's element type disagrees with the flavor this card serves. `key` names it.
+    WrongTensorType,
+}
+
+/// A card, or the named reason there is none. An empty `Card` is never the answer to a refusal.
+pub enum CardOutcome {
+    Ok { card: Card },
+    Refused { why: CardRefusal, key: str },
+}
+
+/// The numbers a decode step needs, all measured in elements.
+///
+/// `kv_dim` is `head_count_kv * head_dim`, which is what makes GQA (fewer kv heads than query heads)
+/// visible to the executor instead of something it has to infer.
+@derive(Eq, Show)
+pub struct Card {
+    pub n_layer: u64,
+    pub n_embd: u64,
+    pub n_ff: u64,
+    pub n_head: u64,
+    pub n_kv_head: u64,
+    pub head_dim: u64,
+    pub kv_dim: u64,
+    pub vocab: u64,
+    pub ctx_train: u64,
+    pub rms_eps: f32,
+    pub rope_base: f32,
+    pub alignment: u64,
+    pub file_size: u64,
+    pub tensor_count: u64,
+    /// How many tensors carry `q4_K` payloads, and how many carry `f32`. Reported so a caller can see
+    /// which half of the model the two math paths actually differ on.
+    pub q4k_tensors: u64,
+    pub f32_tensors: u64,
+}
+
+/// Distinguishes "absent" from "present but not a u32", which the `get_*` helpers collapse together.
+priv enum MetaU32 {
+    Found { v: u64 },
+    Missing,
+    Mistyped,
+}
+
+priv fn meta_u32(buf: [u8], key: str) -> MetaU32 {
+    let .Some(entry) = gguf.find_kv(buf, key) else {
+        return .Missing
+    }
+    match entry.as_u32(buf) {
+        .Some(v) => .Found { v: v.to_u64() },
+        .None => .Mistyped,
+    }
+}
+
+priv enum MetaF32 {
+    Found { v: f32 },
+    Missing,
+    Mistyped,
+}
+
+priv fn meta_f32(buf: [u8], key: str) -> MetaF32 {
+    let .Some(entry) = gguf.find_kv(buf, key) else {
+        return .Missing
+    }
+    match entry.as_f32(buf) {
+        .Some(v) => .Found { v: v },
+        .None => .Mistyped,
+    }
+}
+
+/// A refusal carried out of a helper: the reason plus the key or tensor that caused it.
+priv struct Refusal {
+    pub why: CardRefusal,
+    pub key: str,
+}
+
+priv fn arch_key(suffix: str) -> str {
+    return std.text.concat(std.text.concat(ARCH, "."), suffix)
+}
+
+/// One expected tensor: name, dims, element type. Built from the card, checked against the table.
+priv struct Expect {
+    pub name: str,
+    pub dims: [u64; 4],
+    pub n_dims: u64,
+    pub elem_type: u32,
+}
+
+priv fn expect(move name: str, d0: u64, d1: u64, elem_type: u32) -> Expect {
+    let d: [u64; 4] = [d0, d1, 1u64, 1u64]
+    return Expect { name: name, dims: d, n_dims: if d1 == 1u64 { 1u64 } else { 2u64 }, elem_type: elem_type }
+}
+
+/// Checks one expected tensor against the artifact's table. `None` means the tensor is as promised.
+priv fn check_tensor(a: gguf.Artifact, e: Expect) -> Option<Refusal> {
+    let buf: [u8] = a.view()
+    let .Some(t) = gguf.find_tensor(buf, a.info, e.name) else {
+        return .Some(Refusal { why: .MissingTensor, key: e.name.clone() })
+    }
+    if t.elem_type != e.elem_type {
+        return .Some(Refusal { why: .WrongTensorType, key: e.name.clone() })
+    }
+    if t.n_dims.to_u64() != e.n_dims {
+        return .Some(Refusal { why: .WrongTensorShape, key: e.name.clone() })
+    }
+    let bad: bool = false
+    for i: u64 in 0u64..e.n_dims {
+        if t.dims[i] != e.dims[i] {
+            bad = true
+        }
+    }
+    if bad {
+        return .Some(Refusal { why: .WrongTensorShape, key: e.name.clone() })
+    }
+    return .None
+}
+
+/// Reads the card of a whole artifact: structure, metadata, head split, and the tensor table against
+/// the metadata. First refusal wins, and it is reported with the key or tensor that caused it.
+pub fn model_card(a: gguf.Artifact) -> CardOutcome {
+    // Split first: "this file is one part of a set" is more actionable than "the structure was
+    // refused", and `pkg/gguf` reports a part with a non-Ok status, so a structure-first order would
+    // make this variant unreachable.
+    if a.info.is_split() {
+        return .Refused { why: .SplitArtifact, key: "" }
+    }
+    if !a.info.is_ok() {
+        return .Refused { why: .Structure, key: "" }
+    }
+    let buf: [u8] = a.view()
+
+    // Architecture: absent or other-than-qwen2 is a refusal naming the key.
+    let .Some(arch) = gguf.get_str(buf, "general.architecture") else {
+        return .Refused { why: .UnsupportedArch, key: "general.architecture" }
+    }
+    if arch != ARCH {
+        return .Refused { why: .UnsupportedArch, key: "general.architecture" }
+    }
+
+    // Required u32 metadata, each refusal carrying its own key. `vocab` is deliberately absent: see
+    // `EMB_TENSOR`.
+    let vals: [u64; 6] = [0u64; 6]
+    let keys: [str; 6] = [arch_key("block_count"), arch_key("embedding_length"),
+                          arch_key("feed_forward_length"), arch_key("attention.head_count"),
+                          arch_key("attention.head_count_kv"), arch_key("context_length")]
+    for i: u64 in 0u64..6u64 {
+        match meta_u32(buf, keys[i]) {
+            .Found { v: v } => vals[i] = v,
+            .Missing => return .Refused { why: .MissingKey, key: keys[i].clone() },
+            .Mistyped => return .Refused { why: .WrongKeyType, key: keys[i].clone() },
+        }
+    }
+
+    // f32 metadata: epsilon must be a finite positive fraction, rope base above 1.
+    let eps: f32 = 0.0f32
+    let rope: f32 = 0.0f32
+    match meta_f32(buf, arch_key("attention.layer_norm_rms_epsilon")) {
+        .Found { v: v } => eps = v,
+        .Missing => return .Refused { why: .MissingKey, key: arch_key("attention.layer_norm_rms_epsilon") },
+        .Mistyped => return .Refused { why: .WrongKeyType, key: arch_key("attention.layer_norm_rms_epsilon") },
+    }
+    if !(eps > 0.0f32) || !(eps < 1.0f32) {
+        return .Refused { why: .BadEpsilon, key: arch_key("attention.layer_norm_rms_epsilon") }
+    }
+    match meta_f32(buf, arch_key("rope.freq_base")) {
+        .Found { v: v } => rope = v,
+        .Missing => return .Refused { why: .MissingKey, key: arch_key("rope.freq_base") },
+        .Mistyped => return .Refused { why: .WrongKeyType, key: arch_key("rope.freq_base") },
+    }
+    if !(rope > 1.0f32) {
+        return .Refused { why: .BadRope, key: arch_key("rope.freq_base") }
+    }
+
+    let n_layer: u64 = vals[0u64]
+    let n_embd: u64 = vals[1u64]
+    let n_ff: u64 = vals[2u64]
+    let n_head: u64 = vals[3u64]
+    let n_kv_head: u64 = vals[4u64]
+    let ctx_train: u64 = vals[5u64]
+    if n_head == 0u64 || n_embd % n_head != 0u64 {
+        return .Refused { why: .BadHeadSplit, key: arch_key("attention.head_count") }
+    }
+    if n_kv_head == 0u64 || n_head % n_kv_head != 0u64 {
+        return .Refused { why: .BadHeadSplit, key: arch_key("attention.head_count_kv") }
+    }
+    let head_dim: u64 = n_embd / n_head
+    let kv_dim: u64 = n_kv_head * head_dim
+
+    // The vocabulary, read off the embedding matrix before any expectation depends on it. Checked here
+    // rather than in `expectations` because it is the one expectation the card cannot state from
+    // metadata alone.
+    let vocab: u64 = 0u64
+    let .Some(emb) = gguf.find_tensor(buf, a.info, EMB_TENSOR) else {
+        return .Refused { why: .MissingTensor, key: EMB_TENSOR }
+    }
+    if emb.elem_type != T_F32 {
+        return .Refused { why: .WrongTensorType, key: EMB_TENSOR }
+    }
+    if emb.n_dims.to_u64() != 2u64 || emb.dims[0] != n_embd {
+        return .Refused { why: .WrongTensorShape, key: EMB_TENSOR }
+    }
+    vocab = emb.dims[1]
+
+    // Every tensor the metadata promises, with the dims and type that implies.
+    let q4k: u64 = 0u64
+    let f32n: u64 = 0u64
+    let rows: Vec<gguf.TensorInfo> = a.tensors
+    for i: u64 in 0u64..rows.len() {
+        let tag: u32 = rows[i].elem_type
+        if tag == T_Q4_K {
+            q4k = q4k + 1u64
+        } else if tag == T_F32 {
+            f32n = f32n + 1u64
+        }
+    }
+    let want: Vec<Expect> = expectations(n_layer, n_embd, n_ff, kv_dim)
+    for j: u64 in 0u64..want.len() {
+        if check_tensor(a, want[j]) is .Some(r) {
+            return .Refused { why: r.why, key: r.key }
+        }
+    }
+
+    return .Ok {
+        card: Card {
+            n_layer: n_layer,
+            n_embd: n_embd,
+            n_ff: n_ff,
+            n_head: n_head,
+            n_kv_head: n_kv_head,
+            head_dim: head_dim,
+            kv_dim: kv_dim,
+            vocab: vocab,
+            ctx_train: ctx_train,
+            rms_eps: eps,
+            rope_base: rope,
+            alignment: a.info.alignment,
+            file_size: a.file_size,
+            tensor_count: a.tensors.len(),
+            q4k_tensors: q4k,
+            f32_tensors: f32n,
+        },
+    }
+}
+
+/// The tensor set a `qwen2` model of this shape must carry. Written out rather than inferred from the
+/// table, so an artifact missing a tensor is refused instead of quietly decoded as a smaller model.
+/// `token_embd.weight` is not listed: it is validated where its shape is the source of `vocab`.
+priv fn expectations(n_layer: u64, n_embd: u64, n_ff: u64, kv_dim: u64) -> Vec<Expect> {
+    let out: Vec<Expect> = Vec.new()
+    out.push(expect("output_norm.weight", n_embd, 1u64, T_F32))
+    for i: u64 in 0u64..n_layer {
+        let p: str = std.text.concat("blk.", std.text.show(i))
+        out.push(expect(std.text.concat(p, ".attn_norm.weight"), n_embd, 1u64, T_F32))
+        out.push(expect(std.text.concat(p, ".attn_q.weight"), n_embd, n_embd, T_Q4_K))
+        out.push(expect(std.text.concat(p, ".attn_q.bias"), n_embd, 1u64, T_F32))
+        out.push(expect(std.text.concat(p, ".attn_k.weight"), n_embd, kv_dim, T_Q4_K))
+        out.push(expect(std.text.concat(p, ".attn_k.bias"), kv_dim, 1u64, T_F32))
+        out.push(expect(std.text.concat(p, ".attn_v.weight"), n_embd, kv_dim, T_Q4_K))
+        out.push(expect(std.text.concat(p, ".attn_v.bias"), kv_dim, 1u64, T_F32))
+        out.push(expect(std.text.concat(p, ".attn_output.weight"), n_embd, n_embd, T_Q4_K))
+        out.push(expect(std.text.concat(p, ".ffn_norm.weight"), n_embd, 1u64, T_F32))
+        out.push(expect(std.text.concat(p, ".ffn_gate.weight"), n_embd, n_ff, T_Q4_K))
+        out.push(expect(std.text.concat(p, ".ffn_up.weight"), n_embd, n_ff, T_Q4_K))
+        out.push(expect(std.text.concat(p, ".ffn_down.weight"), n_ff, n_embd, T_Q4_K))
+    }
+    return out
+}
