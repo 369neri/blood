@@ -1,11 +1,14 @@
 /// The model card, pinned against tracked synthetic artifacts.
 ///
-/// The fixtures come from `ops/m3-artifact.py` in the product repo (fixed seed, so their bytes and
-/// hashes are reproducible, and the expected values below are that script's own manifest, not numbers
-/// read back out of the reader). Why synthetic: there is no small model artifact anywhere in the trail
-/// — the model store holds one family whose parts are ~9-11 GB — and M3's first requirement is an
-/// artifact whose metadata and tensor table are *known*, so a wrong card is a wrong assertion rather
-/// than a mystery. Real weights remain an open owner decision (plan row 22).
+/// The fixtures were cut by the product repo's M3 artifact tooling (fixed seed; the expected values
+/// below are that tooling's own manifest, not numbers read back out of the reader). Named as a gap on
+/// both sides: that generator is not committed anywhere the trail can reach, so these bytes are not
+/// reproducible from either repo yet — the fixtures are tracked, the recipe is not.
+///
+/// Why synthetic: there is no small model artifact anywhere in the trail — what the model store holds
+/// is far larger, and its paths and sizes live in the private profile, never here — and M3's first
+/// requirement is an artifact whose metadata and tensor table are *known*, so a wrong card is a wrong
+/// assertion rather than a mystery. Real weights remain an open owner decision (milestone table: M3).
 ///
 /// The refusals matter more than the acceptance: an artifact that lies about a tensor's shape, or is
 /// missing a tensor its metadata promises, must be refused by name. A card that quietly decoded a
