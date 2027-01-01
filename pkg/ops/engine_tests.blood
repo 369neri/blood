@@ -14,6 +14,14 @@
 ///
 /// Extents and dims are stamped by hand from that recipe (`N_EMBD` 256, `attn_q` `[256, 256]`);
 /// nothing here asks the seam what it thinks and then asserts the seam agrees with itself.
+///
+/// What is deliberately NOT tested, and why. The walk's `RowRange` and `RowWindow` arms cannot be
+/// reached from these entry points: the loop is bounded by `v.rows`, and `pkg/seam` already refuses an
+/// out-of-range row (its own `seam_tests` pins that at `View.row_span`). A case reaching them would
+/// need an artifact that cannot exist, and deleting the guard would leave the suite green — so they are
+/// recorded as defensive unreachability, not gates, and are left out of the mutation table. What is
+/// gated is the thing that can actually go wrong: that the walk read the right bytes, which a wrong row
+/// offset reddens through the agreement cases.
 namespace ops_tests
 
 priv const M3_TINY: str = "pkg/decode/fixtures/m3-tiny.gguf"
@@ -193,10 +201,3 @@ fn retired_slot_is_refused() {
     assert_eq(matvec_reference(ws, m, v, xs, ys), want)
     assert_eq(matvec_fused(ws, m, v, xs, ys), want)
 }
-
-/// Why no case here aims at the walk's `RowRange` and `RowWindow` arms: the loop is bounded by
-/// `v.rows`, and `pkg/seam` already refuses an out-of-range row — its own `seam_tests` pins that at
-/// `View.row_span`. A case reaching them would need an artifact that cannot exist, and deleting the
-/// guard would keep the suite green, so those arms are recorded as defensive unreachability and left
-/// out of the mutation table. What is gated here is the thing that can actually go wrong: that the walk
-/// read the right bytes, which the agreement cases above reddens through a wrong row offset.
