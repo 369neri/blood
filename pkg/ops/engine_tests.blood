@@ -143,21 +143,25 @@ test "the two paths agree on an unpacked tensor too, so the walk cannot assume p
         let .Some(v) = view_of("unpacked", m, TOKEN_EMBD) else { assert false }
         assert v.elem_type == quant.GGML_TYPE_F32
         assert v.row_elements == N_EMBD
+        // `[N_EMBD, vocab]` is column-major: 256 elements per row, one row per token in the store.
+        // The recipe's N_VOCAB is 64, so a 256-element destination here is the wrong shape, and the
+        // refusal the case below writes is what the op actually gave when this line said 256.
+        assert v.rows == 64u64
 
         let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
         let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
-        let .Some(y1) = grant("y_ref", mut ws, "y_ref", N_EMBD) else { assert false }
-        let .Some(y2) = grant("y_fused", mut ws, "y_fused", N_EMBD) else { assert false }
+        let .Some(y1) = grant("y_ref", mut ws, "y_ref", 64u64) else { assert false }
+        let .Some(y2) = grant("y_fused", mut ws, "y_fused", 64u64) else { assert false }
         match tensor.store(mut ws, xs, ramp(N_EMBD).view_linear()) {
             .Ok { written: _ } => {},
             _ => { std.r#test.fail_msg("the input could not be written") },
         }
         match matvec_reference(mut ws, m, v, xs, y1)? {
-            .Ok { rows: _, written: _ } => {},
+            .Ok { rows, written } => { assert rows == 64u64 && written == 64u64 },
             _ => { std.r#test.fail_msg("the reference matvec over ${TOKEN_EMBD} refused") },
         }
         match matvec_fused(mut ws, m, v, xs, y2)? {
-            .Ok { rows: _, written: _ } => {},
+            .Ok { rows, written } => { assert rows == 64u64 && written == 64u64 },
             _ => { std.r#test.fail_msg("the fused matvec over ${TOKEN_EMBD} refused") },
         }
         same_rows("unpacked agreement", ws, y1, y2)
