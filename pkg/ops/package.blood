@@ -1,0 +1,35 @@
+/// `ops`: the executor's first op — one dense step over an artifact's weight rows and the workspace's
+/// activation slots.
+///
+/// This is where the M3 join is decided. `pkg/seam` owns the question *which bytes, at which address,
+/// for which row* and answers it one row at a time, re-reading positionally from the file (measured
+/// 2027-01-01: one row of `blk.0.attn_q_proj_weight` scans 266,843,392 bytes — defect
+/// `DEF-GGUF-READ-SCAN`, the whole tensor costs the same 22.8 MB either way). This package therefore
+/// offers the same matvec **twice**: once through the seam's row path, and once as its own walk —
+/// the payload read once, the row windows taken from the seam's own spans, the blocks handed to the
+/// same `pkg/quant` decoder. The two must agree element for element, and that agreement is the gate:
+/// a fused walk that mis-slices a row prints a plausible model instead of an error.
+///
+/// What the walk deliberately does **not** own: address arithmetic. The row offsets come from
+/// `seam::View.row_span`, because a second owner of that arithmetic is how an off-by-one becomes
+/// another tensor's weights (the refusal `seam` was written for). The fused path rebases the seam's
+/// span onto the payload it already holds; it never derives an address from dims and strides itself.
+///
+/// Shapes are refused, never repaired. `x` must hold exactly one number per element of a row and `y`
+/// exactly one per row: padding a short vector or truncating a long one produces a matrix that is
+/// still a matrix, which is the failure this package exists to make loud.
+///
+/// Pure Blood: `caps: []`, zero `unsafe`, zero FFI; file-reading entry points ask for the filesystem
+/// (`needs { std.sys.Fs }`) instead of assuming it.
+Package {
+    name: "ops"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "tensor" },
+        Dep { name: "seam" },
+        Dep { name: "quant" },
+        Dep { name: "gguf" },
+    ]
+}
