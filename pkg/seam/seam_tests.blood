@@ -274,7 +274,7 @@ test "row_weights hands back the table's own bytes, decoded by the gated block p
 /// The norm vector read the way a caller with only the table would read it: positionally, at the
 /// address the table states. Owned on the way out, because a `Bytes` view cannot outlive the read it
 /// came from - which the language enforces, and a test that handed one around would not compile.
-priv fn f32_row_from_file(m: Model, at: u64, len: u64) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn f32_row_from_file(m: Model, at: u64, len: u64) -> Vec<f32> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
     match m.artifact.read_span(m.path, gguf.Span { offset: at, len: len })? {
         .Ok { bytes } => {
             let raw: [u8] = std.bytes.Bytes.view_of(bytes)
