@@ -42,7 +42,7 @@ priv const NORM_BYTES: u64 = 1024u64
 
 /// Opens a model or fails the test naming the seam's own reason. `Option` rather than a filler struct:
 /// a refusal must end the case, not hand back an empty `Model` that the next assertion reads.
-priv fn open_ok(path: str) -> Option[Model] needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn open_ok(path: str) -> Option<Model> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
     match open_model(path)? {
         .Ok { model } => .Some(model),
         .Refused { why, key } => {
@@ -52,7 +52,7 @@ priv fn open_ok(path: str) -> Option[Model] needs { std.sys.Fs } fails { std.sys
     }
 }
 
-priv fn view_ok(m: Model, name: str) -> Option[View] {
+priv fn view_ok(m: Model, name: str) -> Option<View> needs { std.test.Asserts } {
     match view_for(m, name) {
         .Ok { view } => .Some(view),
         .Refused { why, key } => {
@@ -189,7 +189,7 @@ test "every tensor the accepted model carries splits into whole-block rows" {
         // moves, or the card stops promising a tensor the file carries, the arithmetic below truncates
         // silently and this case is what says so. A guard for a file that cannot parse would have
         // guarded nothing; this pins the fact instead.
-        let rows: Vec[gguf.TensorInfo] = m.artifact.tensors
+        let rows: Vec<gguf.TensorInfo> = m.artifact.tensors
         assert rows.len() == 26u64
         let built: u64 = 0u64
         for i: u64 in 0u64..rows.len() {

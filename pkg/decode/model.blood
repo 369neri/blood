@@ -161,7 +161,7 @@ pub struct Expect {
 /// `token_embd.weight` is answered here even though `model_card` validates it before the expectation
 /// list exists (its shape is where `vocab` comes from): a caller gathering a token's row needs the same
 /// single owner for its dims that every other tensor has.
-pub fn expectation(card: Card, name: str) -> Option[Expect] {
+pub fn expectation(card: Card, name: str) -> Option<Expect> {
     if name == EMB_TENSOR {
         return .Some(expect(EMB_TENSOR.clone(), card.n_embd, card.vocab, T_F32))
     }

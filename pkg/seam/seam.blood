@@ -182,7 +182,7 @@ pub fn view_for(m: Model, name: str) -> ViewOutcome {
 
 /// The whole tensor's extent, in file coordinates. Kept as `Option` so a span that cannot be formed is
 /// not handed back as a span of the wrong length.
-pub fn View.data_span(v: View) -> Option[gguf.Span] {
+pub fn View.data_span(v: View) -> Option<gguf.Span> {
     if v.byte_len > std.u64.MAX - v.data_offset {
         return .None
     }
@@ -191,7 +191,7 @@ pub fn View.data_span(v: View) -> Option[gguf.Span] {
 
 /// The bytes of one row. This is the only place in the stack that turns a row index into an address,
 /// and the only place that decides it does not exist.
-pub fn View.row_span(v: View, row: u64) -> Option[gguf.Span] {
+pub fn View.row_span(v: View, row: u64) -> Option<gguf.Span> {
     if row >= v.rows {
         return .None
     }
