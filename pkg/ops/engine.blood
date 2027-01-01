@@ -50,6 +50,11 @@ pub enum OpRefusal {
     RowDecode { why: quant.RowRefusal },
     /// The tensor's payload is not readable as declared.
     PayloadAbsent,
+    /// The write did not land at the extent the slot declares. Defensive: the `YExtent` pre-check above
+    /// answers this question first, on every path, before a byte of the artifact is read. It has a name
+    /// of its own rather than sharing `YExtent` because a caller that saw the two would have no way to
+    /// tell whether the slot was the wrong shape or the two owners of the shape question disagreed.
+    WriteExtent { got: u64, want: u64 },
     /// A row window ran past what the walk holds, or decoded to a length that is not the input's.
     /// Either way the numbers would have come from somewhere else in the file.
     RowWindow { row: u64, got: u64, want: u64 },
@@ -61,13 +66,55 @@ pub enum MatvecOutcome {
     Refused { why: OpRefusal, key: str },
 }
 
-/// The live tensor behind a handle, or nothing. Liveness is asked before shape: an extent mismatch on a
-/// dead handle is not the interesting fact about it, and answering `XExtent` there would imply the slot
-/// is still there to fix.
-priv fn live(ws: tensor.Workspace, id: tensor.SlotId) -> Option<tensor.Tensor> {
-    match tensor.slot_of(ws, id) {
-        .Ok { tensor: t } => .Some(t),
-        .Retired { index: _ } => .None,
+/// Whether the two handles are live, and which one is not.
+priv enum Handles {
+    Live { x: tensor.Tensor, y: tensor.Tensor },
+    Dead { index: u64 },
+}
+
+priv fn handles(ws: tensor.Workspace, x: tensor.SlotId, y: tensor.SlotId) -> Handles {
+    match tensor.slot_of(ws, x) {
+        .Ok { tensor: xt } => match tensor.slot_of(ws, y) {
+            .Ok { tensor: yt } => .Live { x: xt, y: yt },
+            .Retired { index } => .Dead { index: index },
+        },
+        .Retired { index } => .Dead { index: index },
+    }
+}
+
+/// The shape question, asked once. Two copies of these comparisons would be two owners of one rule,
+/// and a rule with two owners is a rule a mutation can pass straight through (measured on the first
+/// `pkg/tensor` sweep: two card rules were behaviourally identical for every fixture in the tree).
+priv fn shape_fault(xt: tensor.Tensor, yt: tensor.Tensor, v: seam.View) -> Option<OpRefusal> {
+    if xt.extent != v.row_elements {
+        return .Some(.XExtent { got: xt.extent, want: v.row_elements })
+    }
+    if yt.extent != v.rows {
+        return .Some(.YExtent { got: yt.extent, want: v.rows })
+    }
+    return .None
+}
+
+/// What both paths need before a byte of the artifact is read: two live handles, two matching shapes,
+/// and the input vector. Refusals are decided here, on both paths, before any row is fetched — which
+/// is what makes a shape error cost nothing instead of costing a pass over the file.
+priv enum Ready {
+    Rows { xv: Vec<f32> },
+    Refused { why: OpRefusal, key: str },
+}
+
+priv fn prepare(ws: tensor.Workspace, x: tensor.SlotId, y: tensor.SlotId, v: seam.View) -> Ready {
+    let key: str = v.name.clone()
+    match handles(ws, x, y) {
+        .Dead { index } => return .Refused { why: .RetiredSlot { index: index }, key: key },
+        .Live { x: xt, y: yt } => match shape_fault(xt, yt, v) {
+            .Some(why) => return .Refused { why: why, key: key },
+            .None => {},
+        },
+    }
+    match tensor.row_of(ws, x) {
+        .Ok { values } => return .Rows { xv: values },
+        .Retired { index } => return .Refused { why: .RetiredSlot { index: index }, key: key },
     }
 }
 
@@ -91,12 +138,12 @@ priv fn finish(
 ) -> MatvecOutcome {
     match tensor.store(mut ws, y, out.view_linear()) {
         .Ok { written } => return .Ok { rows: v.rows, written: written },
-        .Retired { index } => return .Refused { why: .RetiredSlot { index: index }, key: v.name.clone() },
+        .Retired { index: dead } => return .Refused { why: .RetiredSlot { index: dead }, key: v.name.clone() },
         .WrongExtent { name, expected, got } => return .Refused {
-            // Reaching here means this package's pre-check and the workspace disagree about the same
-            // slot. Stated in the workspace's own figures, under the same reason the pre-check uses,
-            // so a caller sees one vocabulary for one question.
-            why: .YExtent { got: expected, want: got },
+            // The workspace's own answer, under a reason the pre-check never produces: if both names
+            // were `YExtent`, deleting the pre-check would change nothing a test can see, and a rule
+            // no mutation can see is not a rule (measured the same day on `pkg/decode`'s card guards).
+            why: .WriteExtent { got: expected, want: got },
             key: name,
         },
     }
@@ -114,21 +161,9 @@ pub fn matvec_reference(
     y: tensor.SlotId
 ) -> MatvecOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
     let key: str = v.name.clone()
-    let .Some(xt) = live(ws, x) else {
-        return .Refused { why: .RetiredSlot { index: x.index() }, key: key }
-    }
-    let .Some(yt) = live(ws, y) else {
-        return .Refused { why: .RetiredSlot { index: y.index() }, key: key }
-    }
-    if xt.extent != v.row_elements {
-        return .Refused { why: .XExtent { got: xt.extent, want: v.row_elements }, key: key }
-    }
-    if yt.extent != v.rows {
-        return .Refused { why: .YExtent { got: yt.extent, want: v.rows }, key: key }
-    }
-    let xv: Vec<f32> = match tensor.row_of(ws, x) {
-        .Ok { values } => values,
-        .Retired { index } => return .Refused { why: .RetiredSlot { index: index }, key: key },
+    let xv: Vec<f32> = match prepare(ws, x, y, v) {
+        .Rows { xv } => xv,
+        .Refused { why, key } => return .Refused { why: why, key: key },
     }
 
     let out: Vec<f32> = Vec.new<f32>()
@@ -156,21 +191,9 @@ pub fn matvec_fused(
     y: tensor.SlotId
 ) -> MatvecOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
     let key: str = v.name.clone()
-    let .Some(xt) = live(ws, x) else {
-        return .Refused { why: .RetiredSlot { index: x.index() }, key: key }
-    }
-    let .Some(yt) = live(ws, y) else {
-        return .Refused { why: .RetiredSlot { index: y.index() }, key: key }
-    }
-    if xt.extent != v.row_elements {
-        return .Refused { why: .XExtent { got: xt.extent, want: v.row_elements }, key: key }
-    }
-    if yt.extent != v.rows {
-        return .Refused { why: .YExtent { got: yt.extent, want: v.rows }, key: key }
-    }
-    let xv: Vec<f32> = match tensor.row_of(ws, x) {
-        .Ok { values } => values,
-        .Retired { index } => return .Refused { why: .RetiredSlot { index: index }, key: key },
+    let xv: Vec<f32> = match prepare(ws, x, y, v) {
+        .Rows { xv } => xv,
+        .Refused { why, key } => return .Refused { why: why, key: key },
     }
 
     let .Some(span) = v.data_span() else {
