@@ -20,17 +20,22 @@ priv fn inside_bar(got: f32, want: f32) -> bool {
     (got - want).abs() <= SIMD_ATOL + SIMD_RTOL * want.abs()
 }
 
-test "DotSimd agrees with the scalar oracle inside the named bar" {
-    let s: Shape = shape_at(0u64)
-    let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
-    let x: Vec<f32> = make_activations(s.k, SEED_ACTIVATION)
-    let blocks: u64 = blocks_per_row(s.k)
-    let want: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
-    let got: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
-    provide { DotScalar } { QuantDot.gemv(packed, s.rows, blocks, x, mut want)? }
-    provide { DotSimd } { QuantDot.gemv(packed, s.rows, blocks, x, mut got)? }
-    for i: u64 in 0..s.rows {
-        assert inside_bar(got[i], want[i])
+test "DotSimd agrees with the scalar oracle inside the named bar, on every measured shape" {
+    // Every shape the ratio measures, not one of them: a bar pinned on the shape that happened to be
+    // first is a bar nobody measured (measured 2027-01-01: the first run reached 1.98e-3 relative on
+    // attn_o while shape 0 sat at 4.3e-5, so the bar below had to be set from the printed maxima).
+    for idx: u64 in 0..SHAPE_COUNT {
+        let s: Shape = shape_at(idx)
+        let packed: Vec<u8> = make_payload(s, SEED_PAYLOAD)
+        let x: Vec<f32> = make_activations(s.k, SEED_ACTIVATION)
+        let blocks: u64 = blocks_per_row(s.k)
+        let want: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+        let got: Vec<f32> = Vec.filled<f32>(s.rows, 0.0f32)
+        provide { DotScalar } { QuantDot.gemv(packed, s.rows, blocks, x, mut want)? }
+        provide { DotSimd } { QuantDot.gemv(packed, s.rows, blocks, x, mut got)? }
+        for i: u64 in 0..s.rows {
+            assert inside_bar(got[i], want[i])
+        }
     }
 }
 

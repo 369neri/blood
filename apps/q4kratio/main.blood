@@ -138,6 +138,7 @@ priv struct DotPair {
     pub simd: Numbers,
     pub scalar: Numbers,
     pub dev_max: f64,
+    pub dev_abs: f64,
 }
 
 priv fn once_dot_simd(s: q4kbench.Shape, packed: [u8], x: [f32], mut y: [f32], mut sink: u64) -> u64 fails { q4kbench.DotError } {
@@ -166,8 +167,11 @@ priv fn run_dots(idx: u64, mut sink: u64) -> DotPair fails { q4kbench.DotError }
     provide { q4kbench.DotSimd } { q4kbench.QuantDot.gemv(packed, s.rows, q4kbench.blocks_per_row(s.k), x, mut got)? }
     // Relative to the oracle's own magnitude, floored so a near-zero row cannot invent a deviation.
     let dev: f64 = 0.0f64
+    let dev_abs: f64 = 0.0f64
     for i: u64 in 0..s.rows {
-        let d: f64 = (got[i] - want[i]).abs().to_f64() / (0.001f64 + want[i].abs().to_f64())
+        let a: f64 = (got[i] - want[i]).abs().to_f64()
+        if a > dev_abs { dev_abs = a }
+        let d: f64 = a / (0.001f64 + want[i].abs().to_f64())
         if d > dev { dev = d }
     }
     for w: u64 in 0..2u64 {
@@ -180,7 +184,7 @@ priv fn run_dots(idx: u64, mut sink: u64) -> DotPair fails { q4kbench.DotError }
         simd.push(once_dot_simd(s, packed, x, mut got, mut sink)?)
         scalar.push(once_dot_scalar(s, packed, x, mut want, mut sink)?)
     }
-    return DotPair { simd: summarize(mut simd), scalar: summarize(mut scalar), dev_max: dev }
+    return DotPair { simd: summarize(mut simd), scalar: summarize(mut scalar), dev_max: dev, dev_abs: dev_abs }
 }
 
 pub fn main() -> u8 {
@@ -204,7 +208,7 @@ pub fn main() -> u8 {
             let dot_outcome: std.Result<DotPair, ()> = try { .Ok(run_dots(idx, mut sink)?) } catch { _ => .Err(()) }
             match dot_outcome {
                 .Ok(d) => {
-                    std.sys.Stdio.eprintln("dots shape=${name} simd_med_ns=${d.simd.med} simd_min_ns=${d.simd.min} scalar_med_ns=${d.scalar.med} scalar_min_ns=${d.scalar.min} dev_max=${d.dev_max}")
+                    std.sys.Stdio.eprintln("dots shape=${name} simd_med_ns=${d.simd.med} simd_min_ns=${d.simd.min} scalar_med_ns=${d.scalar.med} scalar_min_ns=${d.scalar.min} dev_rel_max=${d.dev_max} dev_abs_max=${d.dev_abs}")
                 },
                 .Err(_) => {
                     failed = true
