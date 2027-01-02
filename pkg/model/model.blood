@@ -1,0 +1,220 @@
+/// The arithmetic between the rows: RMS norm, rope, softmax, the gated linear unit, and causal
+/// attention over a cache. Formulas only — no file, no slot, no tensor name. See `package.blood`.
+namespace model
+
+/// Why a numeric step produced no numbers. Every arm is a question the caller can act on, and every
+/// arm carries the figures that decide the answer: a norm that says "wrong shape" without both numbers
+/// sends the operator to read the source.
+///
+/// Nothing here repairs. A norm that padded a short weight vector, or an attention that clamped
+/// `limit` down to `seen`, returns a finite vector of the right length — which is a plausible model
+/// built on numbers that were never there. That is the failure class this package exists to make loud.
+@derive(Eq, Show)
+pub enum ModelRefusal {
+    /// The norm's weight row is not one number per input element.
+    NormExtent { got: u64, want: u64 },
+    /// The step was asked about an empty row. Answering with an empty row would be indistinguishable
+    /// from a row of zeros, and a zero-filled activation is exactly what a decode loop mistakes for a
+    /// computed one.
+    EmptyExtent,
+    /// A rope head has no pairs, or an odd count — the halves would not be the same length, and the
+    /// pairing below would rotate one element against itself.
+    HeadExtent { got: u64 },
+    /// A cache is not `seen` rows of `width`. A cache one element short still yields `seen` scores, all
+    /// finite, the last one built from a row that ran into the next cache's bytes.
+    CacheExtent { name: str, got: u64, want: u64 },
+    /// The query is not `width` numbers, so a score would be a partial dot product.
+    QueryExtent { got: u64, want: u64 },
+    /// Attention was asked for more positions than the cache holds. This is the causal bound: the arm
+    /// that turns "the model read the future" from a silent wrong answer into a named refusal.
+    LimitBeyondSeen { limit: u64, seen: u64 },
+    /// Attention was asked with no position at all. `0` is not a neutral value here: a zero-filled
+    /// output vector is what a masked-out position looks like when the mask is a bug.
+    NoPosition,
+}
+
+pub enum NormOutcome {
+    Ok { values: Vec<f32> },
+    Refused { why: ModelRefusal },
+}
+
+pub enum RopeOutcome {
+    Ok { values: Vec<f32> },
+    Refused { why: ModelRefusal },
+}
+
+pub enum AttnOutcome {
+    Ok { values: Vec<f32> },
+    Refused { why: ModelRefusal },
+}
+
+/// RMS norm: `w[i] * x[i] / rms(x)`, with `eps` **inside** the square root.
+///
+/// `eps` outside the root, or dropped, is not a rounding choice: at the small activations an early
+/// layer really produces it changes every downstream number, and the card already refuses an `eps`
+/// outside `(0, 1)` — so the card's `eps` arriving here unused is a rule no gate can see.
+///
+/// Summed in f64, returned as f32. The accumulation order of the *sum of squares* is a decision the
+/// forward inherits; it is stated here rather than discovered by a comparison that fails.
+pub fn rmsnorm(x: [f32], w: [f32], eps: f32) -> NormOutcome {
+    if x.len() == 0u64 {
+        return .Refused { why: .EmptyExtent }
+    }
+    if w.len() != x.len() {
+        return .Refused { why: .NormExtent { got: w.len(), want: x.len() } }
+    }
+    let acc: f64 = 0.0
+    for i: u64 in 0u64..x.len() {
+        let v: f64 = x[i].to_f64()
+        acc = acc + v * v
+    }
+    let mean: f64 = acc / x.len().to_f64()
+    let scale: f64 = 1.0 / std.f64.sqrt(mean + eps.to_f64())
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for i: u64 in 0u64..x.len() {
+        out.push((w[i].to_f64() * x[i].to_f64() * scale).to_f32())
+    }
+    return .Ok { values: out }
+}
+
+/// Rope, `qwen2` pairing: element `j` rotates against element `j + half`, and the frequency of pair
+/// `j` is `base^(-j / half)`.
+///
+/// The two things this owns, and both are silent if wrong: **which two elements pair** (a stride-2
+/// pairing — interleaved, the other family's answer — produces a vector of the right length that is
+/// wrong in every position past the first), and **which exponent a pair gets** (using `j` where `-j /
+/// half` belongs rotates every head at the same rate, which the model still runs on).
+///
+/// `pos` is the position in the sequence, not an index into the head. At `pos == 0` the rotation is the
+/// identity for every frequency, which is why no case here is stamped at 0: an identity case passes
+/// whether the formula is right or absent.
+pub fn rope(head: [f32], pos: u64, base: f64) -> RopeOutcome {
+    if head.len() == 0u64 || head.len() % 2u64 != 0u64 {
+        return .Refused { why: .HeadExtent { got: head.len() } }
+    }
+    let half: u64 = head.len() / 2u64
+    let out: Vec<f32> = Vec.with_capacity(head.len())
+    for i: u64 in 0u64..head.len() {
+        out.push(0.0f32)
+    }
+    for j: u64 in 0u64..half {
+        let inv: f64 = std.f64.pow(base, (0.0 - j.to_f64()) / half.to_f64())
+        let angle: f64 = pos.to_f64() * inv
+        let c: f64 = std.f64.cos(angle)
+        let s: f64 = std.f64.sin(angle)
+        let lo: f64 = head[j].to_f64()
+        let hi: f64 = head[j + half].to_f64()
+        out[j] = (lo * c - hi * s).to_f32()
+        out[j + half] = (lo * s + hi * c).to_f32()
+    }
+    return .Ok { values: out }
+}
+
+/// Softmax with the maximum subtracted.
+///
+/// The subtraction is not an optimization detail: over scores a real attention row can reach, the
+/// unshifted exponentials overflow to `+INFINITY` and the row divides into NaNs — and `pkg/greedy`
+/// refuses a non-finite candidate by *position*, so the operator is sent to the logits, which were
+/// finite, instead of to the step that made them not numbers.
+///
+/// No refusal for an empty row: an empty score list has an empty answer, and attention refuses the
+/// empty case one level up, where the caller can say which cache was empty.
+pub fn softmax(scores: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(scores.len())
+    if scores.len() == 0u64 {
+        return out
+    }
+    let top: f64 = scores[0u64].to_f64()
+    for i: u64 in 1u64..scores.len() {
+        let v: f64 = scores[i].to_f64()
+        if v > top {
+            top = v
+        }
+    }
+    let sum: f64 = 0.0
+    for i: u64 in 0u64..scores.len() {
+        let p: f64 = std.f64.exp(scores[i].to_f64() - top)
+        sum = sum + p
+        out.push(p.to_f32())
+    }
+    for i: u64 in 0u64..out.len() {
+        out[i] = (out[i].to_f64() / sum).to_f32()
+    }
+    return out
+}
+
+/// The gated linear unit's gate: `x / (1 + exp(-x))`.
+///
+/// The sign inside the exponent is the whole decision. `exp(x)` in the denominator is monotone, finite
+/// and passes through `0.5x` at the origin, so a curve plotted from either version looks like a SiLU;
+/// the difference is at the negative end, where the true gate goes to zero and the flipped one goes to
+/// `x`. An FFN whose gate never closes still produces logits.
+pub fn silu(x: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for i: u64 in 0u64..x.len() {
+        let v: f64 = x[i].to_f64()
+        out.push((v / (1.0 + std.f64.exp(0.0 - v))).to_f32())
+    }
+    return out
+}
+
+/// Causal attention: one query against a flat cache of `seen` rows of `width`, reading only the first
+/// `limit` of them, scaled, softmaxed, and combined over the value cache.
+///
+/// `keys` and `values` are flat in row-major order — row `r` starts at `r * width` — because that is
+/// the layout the KV cache will be allocated in, and a cache whose row stride is decided twice (here
+/// and at allocation) is a cache whose rows drift apart.
+///
+/// Three refusals, all of them silent without the check:
+///   * `limit > seen` reads positions that have not been computed yet — the model reading its own
+///     future, which is the single most expensive class of bug in a decode loop because the output is
+///     fluent;
+///   * a cache whose length is not `seen * width` still yields `seen` finite scores, the last one built
+///     out of whatever followed it in the buffer;
+///   * `limit == 0` answers a vector of zeros, which is what a correctly computed masked position also
+///     looks like.
+///
+/// The dot product is `ops::dot`, deliberately: an attention score summed in a different order than a
+/// matvec is summed in makes the forward's cross-path agreement a coincidence of arithmetic.
+pub fn attention(query: [f32], keys: [f32], values: [f32], width: u64, seen: u64, limit: u64, scale: f32) -> AttnOutcome {
+    if width == 0u64 {
+        return .Refused { why: .EmptyExtent }
+    }
+    if query.len() != width {
+        return .Refused { why: .QueryExtent { got: query.len(), want: width } }
+    }
+    let want: u64 = seen * width
+    if keys.len() != want {
+        return .Refused { why: .CacheExtent { name: "keys", got: keys.len(), want: want } }
+    }
+    if values.len() != want {
+        return .Refused { why: .CacheExtent { name: "values", got: values.len(), want: want } } }
+    if limit == 0u64 {
+        return .Refused { why: .NoPosition }
+    }
+    if limit > seen {
+        return .Refused { why: .LimitBeyondSeen { limit: limit, seen: seen } }
+    }
+
+    let scores: Vec<f32> = Vec.with_capacity(limit)
+    for r: u64 in 0u64..limit {
+        let row: Vec<f32> = Vec.with_capacity(width)
+        for i: u64 in 0u64..width {
+            row.push(keys[r * width + i])
+        }
+        scores.push(ops.dot(row.view_linear(), query) * scale)
+    }
+    let p: Vec<f32> = softmax(scores.view_linear())
+
+    let out: Vec<f32> = Vec.with_capacity(width)
+    for i: u64 in 0u64..width {
+        out.push(0.0f32)
+    }
+    for r: u64 in 0u64..limit {
+        let weight: f32 = p[r]
+        for i: u64 in 0u64..width {
+            out[i] = out[i] + weight * values[r * width + i]
+        }
+    }
+    return .Ok { values: out }
+}

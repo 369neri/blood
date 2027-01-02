@@ -1,0 +1,358 @@
+/// The block's arithmetic, pinned on numbers computed from the formulas — not from this code.
+///
+/// Why hand-stamped rather than compared between two paths: `pkg/ops`' first guard sweep measured that
+/// an agreement gate is blind to a bug in code both paths share (breaking the shared dot product left
+/// the seam path and the fused path agreeing, and the suite green). The forward will compare paths;
+/// these cases are what makes the thing they compare *right*. Every expected value below was computed
+/// from the formula by hand, and the arithmetic is written out beside it so the next reader can check
+/// the stamp without running anything.
+///
+/// Comparisons use a stated tolerance (`1e-5` absolute), not bit equality: f32 rounding and a
+/// summation order this file does not claim are free to move the low bits, while every formula error
+/// this file guards moves the value by far more. Bit-for-bit is the right claim for cross-path
+/// agreement, and that claim lives with the forward, not here.
+///
+/// `ops/model-guard-sweep.py` mutates each decision here — `eps` dropped from the root, the rope pair
+/// joined at stride 2 instead of `half`, the exponent used as the index, the softmax maximum left in,
+/// the SiLU sign flipped, the causal bound clamped instead of refused, the cache extent unasked — and
+/// requires a named case to redden. A case that stays green under its mutation is a comment.
+///
+/// Two things are deliberately NOT stamped, because a stamp there would be decoration: `rope` at
+/// `pos == 0` (the rotation is the identity at 0, so an absent formula passes it), and `softmax` on an
+/// empty row (an empty answer over an empty question says nothing).
+namespace model
+
+priv const TOL: f64 = 0.00001
+
+priv fn close(label: str, got: f32, want: f64) -> () needs { std.test.Asserts } {
+    let d: f64 = got.to_f64() - want
+    if d < 0.0 {
+        d = 0.0 - d
+    }
+    if d > TOL {
+        std.r#test.fail_msg("${label}: got ${std.text.show(got)}, want ${std.text.show(want)} (off by ${std.text.show(d)}, tol ${std.text.show(TOL)})")
+    }
+}
+
+priv fn close_row(label: str, got: [f32], want: [f64]) -> () needs { std.test.Asserts } {
+    if got.len() != want.len() {
+        std.r#test.fail_msg("${label}: got ${got.len()} numbers, want ${want.len()}")
+        return
+    }
+    for i: u64 in 0u64..want.len() {
+        close("${label}[${i}]", got[i], want[i])
+    }
+}
+
+/// rmsnorm: `3/sqrt((9+16)/2 + 0)` = `3/sqrt(12.5)` = 0.848528137, `4/sqrt(12.5)` = 1.131370850.
+/// With `w = [2, 0.5]` and `eps = 0.5` the root is `sqrt(12.5 + 0.5)` = `sqrt(13)`:
+/// `2*3/sqrt(13)` = 1.664100589, `0.5*4/sqrt(13)` = 0.554700196. The second case is the one that
+/// catches an `eps` dropped from the root or added after it: without `eps` the pair would be
+/// 1.697056275 and 0.565685425, which is outside the tolerance on both elements.
+test "rms norm divides by the root-mean-square, with eps inside the root" {
+    match rmsnorm([3.0f32, 4.0f32], [1.0f32, 1.0f32], 0.0f32) {
+        .Ok { values } => {
+            close_row("rms plain", values.view_linear(), [0.848528137, 1.131370850])
+        },
+        .Refused { why } => {
+            std.r#test.fail_msg("rms plain: refused ${std.text.show(why)}")
+        },
+    }
+    match rmsnorm([3.0f32, 4.0f32], [2.0f32, 0.5f32], 0.5f32) {
+        .Ok { values } => {
+            close_row("rms with eps", values.view_linear(), [1.664100589, 0.554700196])
+        },
+        .Refused { why } => {
+            std.r#test.fail_msg("rms with eps: refused ${std.text.show(why)}")
+        },
+    }
+}
+
+/// A short weight row is refused rather than padded, and an empty row is refused rather than answered
+/// as an empty vector — a zero-filled activation is what a decode loop mistakes for a computed one.
+test "rms norm refuses a weight row that is not one number per element" {
+    match rmsnorm([1.0f32, 2.0f32, 3.0f32], [1.0f32, 1.0f32], 0.0f32) {
+        .Ok { values } => {
+            std.r#test.fail_msg("a 2-element weight row over 3 elements answered with ${values.len()} numbers")
+        },
+        .Refused { why } => {
+            match why {
+                .NormExtent { got, want } => {
+                    if got != 2u64 || want != 3u64 {
+                        std.r#test.fail_msg("the refusal points the figures the wrong way: got ${got}, want ${want}")
+                    }
+                },
+                _ => {
+                    std.r#test.fail_msg("expected NormExtent, got ${std.text.show(why)}")
+                },
+            }
+        },
+    }
+    let no_rows: Vec<f32> = []
+    match rmsnorm(no_rows.view_linear(), no_rows.view_linear(), 0.0f32) {
+        .Ok { values } => {
+            std.r#test.fail_msg("an empty row answered with ${values.len()} numbers")
+        },
+        .Refused { why } => {
+            match why {
+                .EmptyExtent => { assert true },
+                _ => {
+                    std.r#test.fail_msg("expected EmptyExtent, got ${std.text.show(why)}")
+                },
+            }
+        },
+    }
+}
+
+/// rope, `qwen2` pairing. `head = [1, 2, 0, 0]`, `half = 2`, `pos = 3`, `base = 10000`:
+///   pair 0: exponent `-0/2` → `inv = 1`, angle 3 → `1*cos(3)` = -0.989992499...
+///   stamped below from the full formula, with both halves of both pairs non-zero so a pairing at the
+///   wrong stride (interleaved, the other family) cannot reproduce any of the four numbers:
+///   pair 0 (`j=0`, `inv=1`, angle 3): lo=1, hi=3 → out[0] = 1*cos3 - 3*sin3 = -1.413352521,
+///                                    out[2] = 1*sin3 + 3*cos3 = -2.828857482
+///   pair 1 (`j=1`, `inv=10000^-0.5=0.01`, angle 0.03): lo=2, hi=4 → out[1] = 2*cos0.03 - 4*sin0.03 =
+///                                    1.879118067, out[3] = 2*sin0.03 + 4*cos0.03 = 4.058191135
+test "rope rotates element j against element j plus half, at base to the minus j over half" {
+    match rope([1.0f32, 2.0f32, 3.0f32, 4.0f32], 3u64, 10000.0) {
+        .Ok { values } => {
+            close_row("rope [1,2,3,4] pos 3", values.view_linear(),
+                      [-1.413352521, 1.879118067, -2.828857482, 4.058191135])
+        },
+        .Refused { why } => {
+            std.r#test.fail_msg("rope refused a 4-element head: ${std.text.show(why)}")
+        },
+    }
+    // The same head at pos 1, and the pair whose upper half is the only non-zero input: `j=1` rotates
+    // element 1 against element 3, so element 1 keeps almost all its value and element 3 picks up
+    // `sin(0.01)`. An interleaved pairing would move element 0 instead, and this row would fail.
+    match rope([0.0f32, 1.0f32, 0.0f32, 0.0f32], 1u64, 10000.0) {
+        .Ok { values } => {
+            close_row("rope [0,1,0,0] pos 1", values.view_linear(),
+                      [0.000000000, 0.999950000, 0.000000000, 0.009999833])
+        },
+        .Refused { why } => {
+            std.r#test.fail_msg("rope refused a 4-element head: ${std.text.show(why)}")
+        },
+    }
+    // A second position on the same head: the angle scales with the position, so pair 1's angle is
+    // 0.02 here and 0.03 above. A formula that used the pair index instead of the position passes one
+    // of those two cases and not both.
+    match rope([1.0f32, 2.0f32, 0.0f32, 0.0f32], 2u64, 10000.0) {
+        .Ok { values } => {
+            close_row("rope [1,2,0,0] pos 2", values.view_linear(),
+                      [-0.416146837, 1.999600013, 0.909297427, 0.039997333])
+        },
+        .Refused { why } => {
+            std.r#test.fail_msg("rope refused a 4-element head: ${std.text.show(why)}")
+        },
+    }
+}
+
+test "rope refuses a head with no pairs" {
+    match rope([1.0f32, 2.0f32, 3.0f32], 1u64, 10000.0) {
+        .Ok { values } => {
+            std.r#test.fail_msg("a 3-element head rotated anyway: ${values.len()} numbers")
+        },
+        .Refused { why } => {
+            match why {
+                .HeadExtent { got } => {
+                    if got != 3u64 {
+                        std.r#test.fail_msg("the refusal names ${got}, not the 3 it was given")
+                    }
+                },
+                _ => {
+                    std.r#test.fail_msg("expected HeadExtent, got ${std.text.show(why)}")
+                },
+            }
+        },
+    }
+}
+
+/// softmax over [1,2,3]: subtract 3, exponentiate → [0.135335281, 0.367879441, 1.0], sum 1.503214722
+/// → [0.090030573, 0.244728471, 0.665240956].
+///
+/// The [1000, 1000] row is the max-subtraction gate: unshifted, both exponentials overflow to
+/// `+INFINITY`, the sum is infinite, and the row divides into NaNs — numbers `pkg/greedy` refuses by
+/// position, sending the operator to a logit row that was perfectly finite.
+test "softmax subtracts the maximum so a wide score row cannot overflow into non-numbers" {
+    close_row("softmax [1,2,3]", softmax([1.0f32, 2.0f32, 3.0f32]).view_linear(),
+              [0.090030573, 0.244728471, 0.665240956])
+    close_row("softmax [1000,1000]", softmax([1000.0f32, 1000.0f32]).view_linear(),
+              [0.500000000, 0.500000000])
+    // The stamped pair alone would not catch an unshifted exponent: `INFINITY / INFINITY` is a NaN,
+    // and a NaN compares false against every tolerance, so the difference test passes it. Finiteness is
+    // asserted explicitly for that row (measured while writing `ops/model-guard-sweep.py`: the entry
+    // that deletes the subtraction stayed green on the values alone).
+    let same: Vec<f32> = softmax([1000.0f32, 1000.0f32])
+    for i: u64 in 0u64..same.len() {
+        if !std.f32.is_finite(same[i]) {
+            std.r#test.fail_msg("softmax [1000,1000] produced a non-number at ${i}")
+        }
+    }
+    // A wide spread stays a distribution: the smaller score goes to zero, and nothing becomes a NaN.
+    let wide: Vec<f32> = softmax([-1000.0f32, 0.0f32])
+    close_row("softmax [-1000,0]", wide.view_linear(), [0.000000000, 1.000000000])
+    for i: u64 in 0u64..wide.len() {
+        if !std.f32.is_finite(wide[i]) {
+            std.r#test.fail_msg("softmax turned a finite row into a non-number at ${i}")
+        }
+    }
+}
+
+/// silu: `2/(1+e^-2)` = 1.761594156, `0/(1+1)` = 0, `-2/(1+e^2)` = -0.238405844.
+///
+/// `-20` is the sign gate: the true gate gives -0.0000000412, a denominator of `1 + exp(x)` gives
+/// -19.99999999. Both curves are monotone and both pass through the origin, which is exactly why the
+/// far end of the negative tail has to be in the test.
+test "the gated linear unit closes toward zero on the negative side" {
+    close_row("silu [0,2,-2]", silu([0.0f32, 2.0f32, -2.0f32]).view_linear(),
+              [0.000000000, 1.761594156, -0.238405844])
+    close("silu -20", silu([-20.0f32])[0u64], -0.0000000412)
+    // And the positive end keeps growing: silu(20) is 19.99999998, not 0.5.
+    close("silu 20", silu([20.0f32])[0u64], 20.0)
+}
+
+/// Causal attention over a flat cache. Keys are the rows [1,0] [0,1] [1,1], values [10,0] [0,20]
+/// [1,1], `width = 2`, `seen = 3`, query [1,1], scale 1:
+///   limit 1 → scores [1] → weights [1] → out [10, 0]
+///   limit 2 → scores [1,1] → weights [.5,.5] → out [5, 10]
+///   limit 3 → scores [1,1,2] → weights [.211943226,.211943226,.576113548] → out [2.695532461,
+///             4.814948037]
+/// The three limits are one test on purpose: reading one position more has to change the answer, which
+/// is what makes a clamped or ignored `limit` visible.
+test "attention reads exactly the positions it is allowed and no others" {
+    let keys: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let vals: Vec<f32> = [10.0f32, 0.0f32, 0.0f32, 20.0f32, 1.0f32, 1.0f32]
+    match attention([1.0f32, 1.0f32], keys.view_linear(), vals.view_linear(), 2u64, 3u64, 1u64, 1.0f32) {
+        .Ok { values } => { close_row("att limit 1", values.view_linear(), [10.000000000, 0.000000000]) },
+        .Refused { why } => { std.r#test.fail_msg("att limit 1 refused: ${std.text.show(why)}") },
+    }
+    match attention([1.0f32, 1.0f32], keys.view_linear(), vals.view_linear(), 2u64, 3u64, 2u64, 1.0f32) {
+        .Ok { values } => { close_row("att limit 2", values.view_linear(), [5.000000000, 10.000000000]) },
+        .Refused { why } => { std.r#test.fail_msg("att limit 2 refused: ${std.text.show(why)}") },
+    }
+    match attention([1.0f32, 1.0f32], keys.view_linear(), vals.view_linear(), 2u64, 3u64, 3u64, 1.0f32) {
+        .Ok { values } => { close_row("att limit 3", values.view_linear(), [2.695532461, 4.814948037]) },
+        .Refused { why } => { std.r#test.fail_msg("att limit 3 refused: ${std.text.show(why)}") },
+    }
+}
+
+/// The scale is applied to the score, before the softmax. Query [2,0] over keys [1,0] [0,1] with
+/// scale 0.5 gives scores [1,0] → weights [0.731058579, 0.268941421] → out [7.310585786, 5.378828427].
+/// Applied *after* the softmax it would give [3.655292893, 2.689414214] — same shape, half the mass,
+/// and every following layer still a layer.
+test "the attention scale acts on the score, not on the weights" {
+    match attention([2.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32, 1.0f32],
+                    [10.0f32, 0.0f32, 0.0f32, 20.0f32], 2u64, 2u64, 2u64, 0.5f32) {
+        .Ok { values } => { close_row("att scale", values.view_linear(), [7.310585786, 5.378828427]) },
+        .Refused { why } => { std.r#test.fail_msg("att scale refused: ${std.text.show(why)}") },
+    }
+}
+
+/// The refusals the cache question can answer, each naming its figures.
+test "attention refuses the future, a short cache, a wrong query and no position" {
+    let keys: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let vals: Vec<f32> = [10.0f32, 0.0f32, 0.0f32, 20.0f32]
+    // 1. the future: 3 positions asked of a 2-row cache. Clamping to `seen` would answer a plausible
+    // vector; the model that read its own future is the one that still writes fluent text.
+    match attention([1.0f32, 1.0f32], keys.view_linear(), vals.view_linear(), 2u64, 2u64, 3u64, 1.0f32) {
+        .Ok { values } => {
+            std.r#test.fail_msg("limit 3 over a 2-row cache answered with ${values.len()} numbers")
+        },
+        .Refused { why } => {
+            match why {
+                .LimitBeyondSeen { limit, seen } => {
+                    if limit != 3u64 || seen != 2u64 {
+                        std.r#test.fail_msg("the causal refusal names ${seen} seen and ${limit} asked")
+                    }
+                },
+                _ => { std.r#test.fail_msg("expected LimitBeyondSeen, got ${std.text.show(why)}") },
+            }
+        },
+    }
+    // 2. a cache one element short still yields finite scores; the last one is built from what followed
+    // it in the buffer.
+    match attention([1.0f32, 1.0f32], [1.0f32, 0.0f32, 0.0f32], vals.view_linear(), 2u64, 2u64, 2u64, 1.0f32) {
+        .Ok { values } => {
+            std.r#test.fail_msg("a 3-element key cache for 2 rows of 2 answered with ${values.len()} numbers")
+        },
+        .Refused { why } => {
+            match why {
+                .CacheExtent { name, got, want } => {
+                    if name != "keys" || got != 3u64 || want != 4u64 {
+                        std.r#test.fail_msg("the cache refusal says ${name}: got ${got}, want ${want}")
+                    }
+                },
+                _ => { std.r#test.fail_msg("expected CacheExtent, got ${std.text.show(why)}") },
+            }
+        },
+    }
+    // 3. the values cache, named as itself.
+    let short_vals: Vec<f32> = [1.0f32]
+    match attention([1.0f32, 1.0f32], keys.view_linear(), short_vals.view_linear(), 2u64, 2u64, 2u64, 1.0f32) {
+        .Ok { values } => {
+            std.r#test.fail_msg("a 1-element value cache answered with ${values.len()} numbers")
+        },
+        .Refused { why } => {
+            match why {
+                .CacheExtent { name, got, want } => {
+                    if name != "values" || got != 1u64 || want != 4u64 {
+                        std.r#test.fail_msg("the cache refusal says ${name}: got ${got}, want ${want}")
+                    }
+                },
+                _ => { std.r#test.fail_msg("expected CacheExtent, got ${std.text.show(why)}") },
+            }
+        },
+    }
+    // 4. a query that is not one number per cache element: a partial dot product is a finite number.
+    match attention([1.0f32], keys.view_linear(), vals.view_linear(), 2u64, 2u64, 2u64, 1.0f32) {
+        .Ok { values } => {
+            std.r#test.fail_msg("a 1-element query over width 2 answered with ${values.len()} numbers")
+        },
+        .Refused { why } => {
+            match why {
+                .QueryExtent { got, want } => {
+                    if got != 1u64 || want != 2u64 {
+                        std.r#test.fail_msg("the query refusal: got ${got}, want ${want}")
+                    }
+                },
+                _ => { std.r#test.fail_msg("expected QueryExtent, got ${std.text.show(why)}") },
+            }
+        },
+    }
+    // 5. no position at all, and a zero width: both would answer a zero vector, which is also what a
+    // correctly masked position looks like.
+    match attention([1.0f32, 1.0f32], keys.view_linear(), vals.view_linear(), 2u64, 2u64, 0u64, 1.0f32) {
+        .Ok { values } => {
+            std.r#test.fail_msg("limit 0 answered with ${values.len()} numbers")
+        },
+        .Refused { why } => {
+            match why {
+                .NoPosition => { assert true },
+                _ => { std.r#test.fail_msg("expected NoPosition, got ${std.text.show(why)}") },
+            }
+        },
+    }
+    let no_cache: Vec<f32> = []
+    match attention([1.0f32], no_cache.view_linear(), no_cache.view_linear(), 0u64, 0u64, 1u64, 1.0f32) {
+        .Ok { values } => {
+            std.r#test.fail_msg("a zero-width cache answered with ${values.len()} numbers")
+        },
+        .Refused { why } => {
+            match why {
+                .EmptyExtent => { assert true },
+                _ => { std.r#test.fail_msg("expected EmptyExtent, got ${std.text.show(why)}") },
+            }
+        },
+    }
+}
+
+/// The one dependency this package has: the score is summed by `pkg/ops`, in the same order the matvec
+/// sums in. Stamped so a change to that shared primitive cannot arrive as a silent improvement.
+test "the shared dot product pairs element i with element i" {
+    let a: Vec<f32> = [1.0f32, 2.0f32, 3.0f32]
+    let b: Vec<f32> = [4.0f32, 5.0f32, 6.0f32]
+    close("ops.dot 1*4+2*5+3*6", ops.dot(a.view_linear(), b.view_linear()), 32.0)
+    let neg: Vec<f32> = [-1.0f32, 2.0f32, -3.0f32]
+    close("ops.dot signed", ops.dot(neg.view_linear(), b.view_linear()), -12.0)
+}

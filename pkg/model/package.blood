@@ -1,0 +1,36 @@
+/// `model`: the arithmetic of one `qwen2` block, decided once, away from the bytes.
+///
+/// `pkg/seam` answers *which bytes, at which address, for which row*; `pkg/quant` turns a packed unit
+/// into weights; `pkg/ops` turns those weights and an activation row into an output row; `pkg/greedy`
+/// turns a row of logits into one id. What is left — and what would otherwise be written inline in an
+/// executor, where a wrong formula prints a plausible model — is the arithmetic in between: the RMS
+/// scale, the rope rotation, the softmax, the gated linear unit, and the causal attention that reads a
+/// cache and refuses to read past the positions it has seen. This file owns those formulas.
+///
+/// It is a package of its own rather than lines in the forward for one structural reason, measured on
+/// `pkg/ops`' first guard sweep: **an agreement gate cannot see a bug in code both paths share.** The
+/// seam path and the fused path agree on the wrong number when the shared primitive is wrong. So the
+/// primitives get their own hand-stamped cases *before* a forward is allowed to depend on them, and
+/// `ops/model-guard-sweep.py` breaks each decision here and requires a named case to redden.
+///
+/// The expected numbers are computed from the formulas, not from this code: an f32 result is compared
+/// to an f64 constant with a stated tolerance, so a formula error (a dropped `eps`, a rope pair joined
+/// at the wrong stride, a softmax that overflows, a `silu` with a flipped sign) moves the value by far
+/// more than the tolerance, while the low bits that accumulation order is free to move are not
+/// claimed. Cross-path agreement — bit-for-bit, no tolerance — is the *forward's* gate, and it is a
+/// different claim; it belongs to the slice that wires a token through these functions.
+///
+/// What deliberately has no rule here: no cache allocation policy, no slot lifetimes, no tensor names.
+/// Those belong to the forward and to `pkg/tensor`; a formula that also reaches for a file would put a
+/// second owner of the byte question below `pkg/seam`. The one dependency is `pkg/ops`, for its dot
+/// product: attention scores must be summed in the same order as the matvec sums them, or "the paths
+/// agree" stops meaning anything.
+Package {
+    name: "model"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "ops" },
+    ]
+}
