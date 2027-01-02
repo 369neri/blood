@@ -168,3 +168,317 @@ priv fn add_bias(
         },
     }
 }
+
+// --------------------------------------------------------------------------------
+// Step 5a-ii: one round's attention, over the workspace's cache.
+//
+// Three decisions live here and nowhere else in the tree, and each is invisible one level down:
+//
+//   * limit = pos + 1. model.attention refuses a limit past the rows it holds, but it will happily
+//     attend to every row it is *given*. A decode round's cache is longer than the position (the rows
+//     after it are the next tokens' territory, or this pool's leftovers), so passing `seen` as the
+//     limit is the "model read the future" bug with the refusal still in the tree and never reached.
+//     Pinned by a poisoned row: the cache holds a row at a later position whose key and value would
+//     dominate the softmax, and the answer at `pos` must not move by one bit.
+//   * the key is rotated, the value is not. At pos == 0 with one row per group, softmax over a single
+//     score is exactly 1, so the answer IS that row -- an exact differential that fails the moment rope
+//     is applied to v, or applied to the wrong tensor.
+//   * which key group a query head reads is the card's. The cache is the whole round's -- group-major,
+//     `n_kv_head` groups of `seen` rows of `head_dim` -- so the group index selects real bytes. Reading
+//     `head` instead of `head / group_size` is invisible at head 0 and wrong from head 2 on, which is
+//     why the gate poisons the *other* group and requires an unaffected answer to stay unmoved.
+//
+// Deliberately absent, named here rather than discovered later: no output projection, no residual, no
+// FFN, no layer loop, no loop over all query heads (the head is a parameter so the group map can be
+// gated), and no cache growth -- the caller allocates the round's cache and retires the round. Those
+// are 5a-iii's, recorded in ENGINE-PLAN.md action 5.
+// --------------------------------------------------------------------------------
+
+/// Why a round produced no attention output. A projection stage's reason is carried unchanged, for the
+/// same reason `OpFault` is: the two paths answer with different figures, and renaming them here throws
+/// away which stage answered.
+@derive(Eq, Show)
+pub enum StepRefusal {
+    /// A projection stage refused (no such tensor on this card, a bias of the wrong length, ...).
+    Proj { why: FwdRefusal },
+    /// The requested query head is not on this card. Asking for head 4 of a 4-head model reads past the
+    /// projected vector; answering with zeros there is a fluent wrong answer.
+    HeadBeyond { head: u64, heads: u64 },
+    /// The cache does not hold `n_kv_head` groups of `seen` rows of `head_dim`. Checked before one
+    /// number is read: a cache one row short still yields `seen` finite scores, the last built out of
+    /// whatever follows it in the pool.
+    CacheShape { name: str, got: u64, want: u64 },
+    /// The position asks for a row the cache does not have. `limit` and `seen` are the figures the
+    /// caller can act on: a longer cache, or a position inside it.
+    BeyondCache { limit: u64, seen: u64 },
+    /// The formula layer refused, with its own reason (extent, the causal bound, an empty row).
+    Fault { why: ModelRefusal },
+    /// A workspace refused the read or write: never allocated, or retired with its round.
+    DeadSlot { index: u64 },
+    /// The round's scratch did not fit the budget -- where "this flavor does not fit this device class"
+    /// surfaces in the middle of a decode, carrying the two figures the operator acts on.
+    NoRoom { name: str, wanted: u64, remaining: u64 },
+}
+
+pub enum StepOutcome {
+    Ok { head: u64, kv_head: u64, seen: u64, limit: u64, values: Vec<f32> },
+    Refused { why: StepRefusal, key: str },
+}
+
+priv fn tensor_name(layer: str, suffix: str) -> str {
+    return "blk.${layer}.${suffix}"
+}
+
+priv enum Grant {
+    Got { slot: tensor.SlotId },
+    Out { name: str, wanted: u64, remaining: u64 },
+}
+
+/// One vector slot of `n` elements. A zero-length request is refused upstream by the workspace (a zero
+/// dimension has no extent), which is where the shape refusal belongs.
+priv fn grant_slot(mut ws: tensor.Workspace, name: str, n: u64) -> Grant {
+    let dims: [u64; 4] = [n, 0u64, 0u64, 0u64]
+    return match tensor.alloc(mut ws, name.clone(), dims, 1u64) {
+        .Ok { slot } => .Got { slot: slot },
+        .NoRoom { name: nm, wanted: w, remaining: r } => .Out { name: nm, wanted: w, remaining: r },
+        .BadDims { name: nm, dims: _, n_dims: _, why: _ } => .Out { name: nm, wanted: n, remaining: 0u64 },
+    }
+}
+
+priv enum Rotate {
+    Done { values: Vec<f32> },
+    Fault { why: ModelRefusal },
+}
+
+/// Rotate every head of a projected vector at `pos`, leaving the vector's own layout alone: heads are
+/// contiguous slabs of `head_dim` in card order, so a head rotated at the wrong stride is the same
+/// model at a different position, which no later stage can see.
+priv fn rotate_heads(values: [f32], heads: u64, dim: u64, pos: u64, base: f32) -> Rotate {
+    let out: Vec<f32> = Vec.with_capacity(values.len())
+    for h: u64 in 0u64..heads {
+        let head: Vec<f32> = Vec.with_capacity(dim)
+        for i: u64 in 0u64..dim {
+            head.push(values[h * dim + i])
+        }
+        match rope(head.view_linear(), pos, base.to_f64()) {
+            .Ok { values: r } => {
+                for i: u64 in 0u64..r.len() {
+                    out.push(r[i])
+                }
+            },
+            .Refused { why } => return .Fault { why: why },
+        }
+    }
+    return .Done { values: out }
+}
+
+priv enum RowWrite {
+    Written,
+    Gone { index: u64 },
+}
+
+/// Write one row into the cache, every other row exactly as it was. The cache is read whole and stored
+/// whole because the workspace has no partial store -- and it refuses a store whose length is not the
+/// slot's extent rather than copying what fits, which is the failure mode this file exists to keep out.
+priv fn put_row(
+    mut ws: tensor.Workspace,
+    slot: tensor.SlotId,
+    row: u64,
+    dim: u64,
+    values: [f32]
+) -> RowWrite {
+    let buf: Vec<f32> = match tensor.row_of(ws, slot) {
+        .Ok { values } => values,
+        .Retired { index } => return .Gone { index: index },
+    }
+    for i: u64 in 0u64..dim {
+        buf[row * dim + i] = values[i]
+    }
+    return match tensor.store(mut ws, slot, buf.view_linear()) {
+        .Ok { written: _ } => .Written,
+        .Retired { index } => .Gone { index: index },
+        .WrongExtent { name: _, expected: _, got: _ } => .Gone { index: tensor.SlotId.index(slot) },
+    }
+}
+
+/// One query head's attention for one round: project q, k and v by tensor name, rotate every head at
+/// `pos`, write this round's key and value into the group's row `pos`, and attend over the group's
+/// `seen` rows with `limit = pos + 1`.
+///
+/// `x` holds the round's input (`n_embd` numbers, already stored). `kcache`/`vcache` are the round's
+/// whole KV pair: `n_kv_head * seen * head_dim` elements, group-major -- group g, row r, element e sits
+/// at `((g * seen) + r) * head_dim + e`. Scratch slots are allocated here and belong to the round: the
+/// caller retires the round, and a retired handle refuses rather than reading the last token's numbers
+/// into this one.
+pub fn attention_step(
+    mut ws: tensor.Workspace,
+    m: seam.Model,
+    layer: str,
+    pos: u64,
+    seen: u64,
+    head: u64,
+    x: tensor.SlotId,
+    kcache: tensor.SlotId,
+    vcache: tensor.SlotId,
+    path: RowPath
+) -> StepOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let card: decode.Card = m.card
+    let dim: u64 = card.head_dim
+    let qname: str = tensor_name(layer, "attn_q.weight")
+    if head >= card.n_head {
+        return .Refused { why: .HeadBeyond { head: head, heads: card.n_head }, key: qname.clone() }
+    }
+    let qbias: str = tensor_name(layer, "attn_q.bias")
+    let kname: str = tensor_name(layer, "attn_k.weight")
+    let kbias: str = tensor_name(layer, "attn_k.bias")
+    let vname: str = tensor_name(layer, "attn_v.weight")
+    let vbias: str = tensor_name(layer, "attn_v.bias")
+    let .Some(qw) = tensor_view(m, qname.clone()) else {
+        return .Refused { why: .Proj { why: .AbsentView { why: .Absent } }, key: qname }
+    }
+    let .Some(qb) = tensor_view(m, qbias.clone()) else {
+        return .Refused { why: .Proj { why: .AbsentView { why: .Absent } }, key: qbias }
+    }
+    let .Some(kw) = tensor_view(m, kname.clone()) else {
+        return .Refused { why: .Proj { why: .AbsentView { why: .Absent } }, key: kname }
+    }
+    let .Some(kb) = tensor_view(m, kbias.clone()) else {
+        return .Refused { why: .Proj { why: .AbsentView { why: .Absent } }, key: kbias }
+    }
+    let .Some(vw) = tensor_view(m, vname.clone()) else {
+        return .Refused { why: .Proj { why: .AbsentView { why: .Absent } }, key: vname }
+    }
+    let .Some(vb) = tensor_view(m, vbias.clone()) else {
+        return .Refused { why: .Proj { why: .AbsentView { why: .Absent } }, key: vbias }
+    }
+
+    // The group this query head reads, and the cache's own shape, both before a number moves.
+    let group: u64 = card.n_head / card.n_kv_head
+    let kv_head: u64 = head / group
+    let want: u64 = card.n_kv_head * seen * dim
+    match tensor.slot_of(ws, kcache) {
+        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: "kcache" },
+        .Ok { tensor: t } => {
+            if t.extent != want {
+                return .Refused {
+                    why: .CacheShape { name: t.name.clone(), got: t.extent, want: want },
+                    key: t.name.clone(),
+                }
+            }
+        },
+    }
+    match tensor.slot_of(ws, vcache) {
+        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: "vcache" },
+        .Ok { tensor: t } => {
+            if t.extent != want {
+                return .Refused {
+                    why: .CacheShape { name: t.name.clone(), got: t.extent, want: want },
+                    key: t.name.clone(),
+                }
+            }
+        },
+    }
+    let limit: u64 = pos + 1u64
+    if limit > seen {
+        return .Refused { why: .BeyondCache { limit: limit, seen: seen }, key: "cache" }
+    }
+
+    // Three projections, each refused by the tensor's name if the artifact does not carry it.
+    let qs: tensor.SlotId = match grant_slot(mut ws, "attn.q", qw.rows) {
+        .Got { slot } => slot,
+        .Out { name: nm, wanted: w, remaining: r } => return .Refused {
+            why: .NoRoom { name: nm, wanted: w, remaining: r }, key: qname,
+        },
+    }
+    let ks: tensor.SlotId = match grant_slot(mut ws, "attn.k", kw.rows) {
+        .Got { slot } => slot,
+        .Out { name: nm, wanted: w, remaining: r } => return .Refused {
+            why: .NoRoom { name: nm, wanted: w, remaining: r }, key: kname,
+        },
+    }
+    let vs: tensor.SlotId = match grant_slot(mut ws, "attn.v", vw.rows) {
+        .Got { slot } => slot,
+        .Out { name: nm, wanted: w, remaining: r } => return .Refused {
+            why: .NoRoom { name: nm, wanted: w, remaining: r }, key: vname,
+        },
+    }
+    match projection(mut ws, m, qw, qb, x, qs, path)? {
+        .Refused { why, key } => return .Refused { why: .Proj { why: why }, key: key },
+        .Ok { rows: _, written: _ } => {},
+    }
+    match projection(mut ws, m, kw, kb, x, ks, path)? {
+        .Refused { why, key } => return .Refused { why: .Proj { why: why }, key: key },
+        .Ok { rows: _, written: _ } => {},
+    }
+    match projection(mut ws, m, vw, vb, x, vs, path)? {
+        .Refused { why, key } => return .Refused { why: .Proj { why: why }, key: key },
+        .Ok { rows: _, written: _ } => {},
+    }
+
+    let qvec: Vec<f32> = match tensor.row_of(ws, qs) {
+        .Ok { values } => values,
+        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: qname },
+    }
+    let kvec: Vec<f32> = match tensor.row_of(ws, ks) {
+        .Ok { values } => values,
+        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: kname },
+    }
+    let vvec: Vec<f32> = match tensor.row_of(ws, vs) {
+        .Ok { values } => values,
+        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: vname },
+    }
+
+    // The key is rotated at the position this round writes; the value never is.
+    let qrot: Vec<f32> = match rotate_heads(qvec.view_linear(), card.n_head, dim, pos, card.rope_base) {
+        .Fault { why } => return .Refused { why: .Fault { why: why }, key: qname },
+        .Done { values } => values,
+    }
+    let krot: Vec<f32> = match rotate_heads(kvec.view_linear(), card.n_kv_head, dim, pos, card.rope_base) {
+        .Fault { why } => return .Refused { why: .Fault { why: why }, key: kname },
+        .Done { values } => values,
+    }
+    let kvhead: Vec<f32> = Vec.with_capacity(dim)
+    for i: u64 in 0u64..dim {
+        kvhead.push(krot[kv_head * dim + i])
+    }
+    let vhead: Vec<f32> = Vec.with_capacity(dim)
+    for i: u64 in 0u64..dim {
+        vhead.push(vvec[kv_head * dim + i])
+    }
+
+    let slot_row: u64 = (kv_head * seen) + pos
+    match put_row(mut ws, kcache, slot_row, dim, kvhead.view_linear()) {
+        .Gone { index } => return .Refused { why: .DeadSlot { index: index }, key: "kcache" },
+        .Written => {},
+    }
+    match put_row(mut ws, vcache, slot_row, dim, vhead.view_linear()) {
+        .Gone { index } => return .Refused { why: .DeadSlot { index: index }, key: "vcache" },
+        .Written => {},
+    }
+
+    // Read this group's rows out of the shared cache: attention wants one head's rows contiguous.
+    let kbuf: Vec<f32> = match tensor.row_of(ws, kcache) {
+        .Ok { values } => values,
+        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: "kcache" },
+    }
+    let vbuf: Vec<f32> = match tensor.row_of(ws, vcache) {
+        .Ok { values } => values,
+        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: "vcache" },
+    }
+    let base: u64 = kv_head * seen * dim
+    let kgroup: Vec<f32> = Vec.with_capacity(seen * dim)
+    let vgroup: Vec<f32> = Vec.with_capacity(seen * dim)
+    for i: u64 in 0u64..(seen * dim) {
+        kgroup.push(kbuf[base + i])
+        vgroup.push(vbuf[base + i])
+    }
+    let qhead: Vec<f32> = Vec.with_capacity(dim)
+    for i: u64 in 0u64..dim {
+        qhead.push(qrot[head * dim + i])
+    }
+    let scale: f32 = (1.0 / std.f64.sqrt(dim.to_f64())).to_f32()
+    return match attention(qhead.view_linear(), kgroup.view_linear(), vgroup.view_linear(), dim, seen, limit, scale) {
+        .Ok { values } => .Ok { head: head, kv_head: kv_head, seen: seen, limit: limit, values: values },
+        .Refused { why } => .Refused { why: .Fault { why: why }, key: kname },
+    }
+}

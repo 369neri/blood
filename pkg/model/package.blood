@@ -31,6 +31,12 @@
 /// why `seam`, `tensor` and `quant` joined the dependencies — the formulas above still touch none of
 /// them, and the split between the two files is the boundary: `model.blood` is arithmetic with no byte
 /// in it, `forward.blood` is where the bytes arrive.
+///
+/// `decode` joined for the same reason and not a decorative one: a decode round must know how many
+/// heads the model has, how wide each is, and which key group a query head reads. That answer is
+/// `decode.Card`, reached through `seam.Model.card`. Naming the type means naming the dependency — the
+/// compiler refuses the first (`undeclared_dep`), which is the right answer: the head split is a card
+/// fact, and a forward that guessed it would be a second owner of the model's shape.
 Package {
     name: "model"
     src: "."
@@ -41,5 +47,6 @@ Package {
         Dep { name: "seam" },
         Dep { name: "tensor" },
         Dep { name: "quant" },
+        Dep { name: "decode" },
     ]
 }
