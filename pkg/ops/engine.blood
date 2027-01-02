@@ -5,10 +5,15 @@
 /// for which row*, and answers it one row at a time, re-reading positionally from the file (measured
 /// 2027-01-01: one row of a 4096-column f32 `attn_q_proj` scans 266,843,392 bytes — defect
 /// `DEF-GGUF-READ-SCAN`; the whole tensor costs the same 22.8 MB either way). So the same matvec is
-/// offered **twice**: once through the seam's row path, and once as this package's own walk — payload
+/// offered **three times**: once through the seam's row path, once as this package's own walk — payload
 /// read once, row windows taken from the seam's own spans, blocks handed to the same `pkg/quant`
-/// decoder. The two must agree element for element, and that agreement is the gate: a walk that
-/// mis-slices a row prints a plausible model instead of an error.
+/// decoder — and once with the bound math doing the multiply (`matvec_bound`, plan decision 1's path, a
+/// comparator and not a shipping kernel). The first two must agree element for element, bit for bit, and
+/// that agreement is the gate on the bytes: a walk that mis-slices a row prints a plausible model instead
+/// of an error. The third must agree **within a stated tolerance**, because after a multiply the low bits
+/// belong to the implementation — accumulation order, SIMD repack and backend choice move them (recorded
+/// at M2 gate (b)). A gate that demanded `to_bits` equality of the bound path would fail for a reason
+/// nobody owns, and a gate that fails for nobody's fault gets disabled.
 ///
 /// What the walk deliberately does not own: address arithmetic. Row offsets come from
 /// `seam::View.row_span` and are rebased onto the payload the call already holds. A second owner of
@@ -27,8 +32,11 @@
 /// trap. The mutation table for this package therefore mutates what a file *can* break — the offset the
 /// walk slices at, the element type it decodes with, the extent guards, the handle it reports.
 ///
-/// Pure Blood: `caps: []`, zero `unsafe`, zero FFI; the file-reading entry points ask for the
-/// filesystem (`needs { std.sys.Fs }`) instead of assuming it.
+/// Pure Blood: `caps: []`, zero `unsafe`, zero FFI **in the two shipping paths**; the file-reading entry
+/// points ask for the filesystem (`needs { std.sys.Fs }`) instead of assuming it. The bound path asks for
+/// the `blas.Blas` **service** and names no provider, so the package opts into FFI for the test that
+/// wires the vendor bound, exactly as `q4kbench` does — the op stays provider-blind, which is what lets
+/// one call site answer both the bound and the pure-Blood control.
 namespace ops
 
 /// Why a matvec produced no output. One arm per question the caller can act on, with the figures that
@@ -58,6 +66,15 @@ pub enum OpRefusal {
     /// A row window ran past what the walk holds, or decoded to a length that is not the input's.
     /// Either way the numbers would have come from somewhere else in the file.
     RowWindow { row: u64, got: u64, want: u64 },
+    /// The bound path asked the decoder for the whole tensor and got a length that is not one number
+    /// per element per row. `RowWindow` cannot carry this: the bound path has no row index, because it
+    /// never slices a row.
+    MatrixExtent { got: u64, want: u64 },
+    /// The bound math service refused the call - its own argument validation, or a provider's index
+    /// limit (`blas.cblas.Live` bounds dimensions to `i32.MAX`). Carried unchanged rather than
+    /// flattened: the service owns the reason, and a caller that sees `DimensionOverflow` knows the
+    /// tensor outgrew the provider rather than that the model is malformed.
+    BoundMath { why: blas.Error },
 }
 
 /// A matvec's output, or the reason there is none.
@@ -236,6 +253,75 @@ pub fn matvec_fused(
             return .Refused { why: .RowWindow { row: r, got: wv.len(), want: xv.len() }, key: key }
         }
         out.push(dot(wv.view_linear(), xv.view_linear()))
+    }
+    return finish(mut ws, y, out, v)
+}
+
+/// The service's raise turned into this package's refusal. `sgemv` fails with `blas.Error`; the matvec's
+/// answer type is `MatvecOutcome`, so the raise is caught once here rather than propagated as a `fails`
+/// through every caller of every path — a bound-only raise would otherwise ride along with the two paths
+/// that cannot produce it.
+priv fn gemv_or_fault(
+    rows: u64,
+    cols: u64,
+    mat: [f32],
+    x: [f32],
+    mut out: [f32]
+) -> Option<blas.Error> needs { blas.Blas } {
+    return try {
+        blas.Blas.sgemv(
+            .NoTrans, rows, cols, 1.0f32, mat, cols, x, 1u64, 0.0f32, mut out, 1u64,
+        )?
+        .None
+    } catch { why => .Some(why) }
+}
+
+/// `y = W · x` with the bound math doing the multiply: the tensor handed to the decoder **whole**, then
+/// one `sgemv` through whichever `blas.Blas` the caller wired (vendor `blas.cblas.Live`, or pure Blood
+/// `blas.Ref`). This is plan decision 1's bound path, and it is a **comparator, not a shipping kernel**:
+/// it materializes `rows · row_elements` `f32` weights, 8x the packed bytes, which is the cost the Q4_K
+/// flavor exists to refuse (measured at M2 gate (b): 3.43 GB `f32` against 482 MB packed across the
+/// q4_K table, and 158 ms of that strategy's 163 ms was the dequant pass). It is here so the milestone
+/// gate has an outside witness for our kernels, and so a kernel regression cannot be defended by the
+/// fact that both of our own paths agree — they share a summation, so they agree on a wrong number too.
+///
+/// What it does **not** own, deliberately: the shape question (`prepare`, the same owner the other two
+/// paths ask) and the write (`finish`, same owner). And unlike the walk it forms no row addresses at all
+/// — the decoder gets the whole declared span — so this path cannot become a second owner of `seam`'s
+/// address arithmetic. Row-major with `lda = row_elements` is exactly how a q4_K tensor's rows lie, so
+/// the bound needs no repack and the comparison is about the model, not about a layout trick.
+pub fn matvec_bound(
+    mut ws: tensor.Workspace,
+    m: seam.Model,
+    v: seam.View,
+    x: tensor.SlotId,
+    y: tensor.SlotId
+) -> MatvecOutcome needs { std.sys.Fs, blas.Blas } fails { std.sys.IoError } {
+    let key: str = v.name.clone()
+    let xv: Vec<f32> = match prepare(ws, x, y, v) {
+        .Rows { xv } => xv,
+        .Refused { why, key } => return .Refused { why: why, key: key },
+    }
+    let want: u64 = v.rows * v.row_elements
+    let .Some(span) = v.data_span() else {
+        return .Refused { why: .PayloadAbsent, key: key }
+    }
+    let bytes = match m.artifact.read_span(m.path.clone(), span)? {
+        .Ok { bytes } => bytes,
+        .Refused { why: _ } => return .Refused { why: .PayloadAbsent, key: key },
+    }
+    let payload: [u8] = std.bytes.Bytes.view_of(bytes)
+    let mat: Vec<f32> = match quant.decode_row(v.elem_type, payload, want) {
+        .Ok { weights } => weights,
+        .Refused { why } => return .Refused { why: .RowDecode { why: why }, key: key },
+    }
+    if mat.len() != want {
+        return .Refused { why: .MatrixExtent { got: mat.len(), want: want }, key: key }
+    }
+    let out: Vec<f32> = Vec.filled<f32>(v.rows, 0.0f32)
+    match gemv_or_fault(v.rows, v.row_elements, mat.view_linear(), xv.view_linear(), mut out) {
+        .Some(why) => return .Refused { why: .BoundMath { why: why }, key: key },
+        .None => {}
     }
     return finish(mut ws, y, out, v)
 }

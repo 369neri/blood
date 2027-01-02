@@ -5,10 +5,13 @@
 /// for which row* and answers it one row at a time, re-reading positionally from the file (measured
 /// 2027-01-01: one row of `blk.0.attn_q_proj_weight` scans 266,843,392 bytes — defect
 /// `DEF-GGUF-READ-SCAN`, the whole tensor costs the same 22.8 MB either way). This package therefore
-/// offers the same matvec **twice**: once through the seam's row path, and once as its own walk —
-/// the payload read once, the row windows taken from the seam's own spans, the blocks handed to the
-/// same `pkg/quant` decoder. The two must agree element for element, and that agreement is the gate:
-/// a fused walk that mis-slices a row prints a plausible model instead of an error.
+/// offers the same matvec **three times**: once through the seam's row path, once as its own walk — the
+/// payload read once, the row windows taken from the seam's own spans, the blocks handed to the same
+/// `pkg/quant` decoder — and once through the bound math (`matvec_bound`: the whole tensor decoded by
+/// that same gated decoder, then one `sgemv`). The first two are gated bit-for-bit; the third is gated
+/// within a stated tolerance, because the plan records at M2 that a multiply's low bits belong to the
+/// implementation. `matvec_bound` is a comparator, not a kernel: it holds the weights as `f32`, 8x the
+/// packed bytes — the exact cost the Q4_K flavor refuses to pay.
 ///
 /// What the walk deliberately does **not** own: address arithmetic. The row offsets come from
 /// `seam::View.row_span`, because a second owner of that arithmetic is how an off-by-one becomes
@@ -19,8 +22,14 @@
 /// exactly one per row: padding a short vector or truncating a long one produces a matrix that is
 /// still a matrix, which is the failure this package exists to make loud.
 ///
-/// Pure Blood: `caps: []`, zero `unsafe`, zero FFI; file-reading entry points ask for the filesystem
-/// (`needs { std.sys.Fs }`) instead of assuming it.
+/// Pure Blood: `caps: []`, zero `unsafe`, zero FFI in the two shipping paths; file-reading entry points
+/// ask for the filesystem (`needs { std.sys.Fs }`) instead of assuming it. `blas` is a dependency because
+/// the bound path asks for the `Blas` service without naming a provider. Every test here answers that
+/// service with `blas.Ref` (pure Blood), so the package stays FFI-free: at this pin a test may provide a
+/// C service only from a package that declares the FFI capability (measured - `service_wiring: cannot
+/// provide blas.cblas.Sys: package does not declare capability .Ffi`), so the vendor leg of the
+/// comparison runs in a program's `main`, where `q4kratio` already puts it. The op names the service and
+/// never a provider, which is what keeps that swap a switch rather than a rewrite.
 Package {
     name: "ops"
     src: "."
@@ -31,5 +40,6 @@ Package {
         Dep { name: "seam" },
         Dep { name: "quant" },
         Dep { name: "gguf" },
+        Dep { name: "blas" },
     ]
 }
