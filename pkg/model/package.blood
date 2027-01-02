@@ -37,6 +37,14 @@
 /// `decode.Card`, reached through `seam.Model.card`. Naming the type means naming the dependency — the
 /// compiler refuses the first (`undeclared_dep`), which is the right answer: the head split is a card
 /// fact, and a forward that guessed it would be a second owner of the model's shape.
+///
+/// `blas` joined at 5b-2 for one reason: the forward can now run its projections through the bound
+/// math (`RowPath.Bound` -> `ops::matvec_bound`), and that op asks for the `Blas` **service** without
+/// naming a provider, so the capability has to be declared along the whole chain that can reach a
+/// projection. The package still has `caps: []` and no FFI: every case answers that service with
+/// `blas.Ref` (pure Blood). At this pin a test may not provide a C-backed service from a package that
+/// lacks the FFI capability, which is why the vendor leg of the comparison belongs to a program's
+/// `main`, the way `q4kratio` already puts it there.
 Package {
     name: "model"
     src: "."
@@ -49,5 +57,6 @@ Package {
         Dep { name: "quant" },
         Dep { name: "decode" },
         Dep { name: "greedy" },
+        Dep { name: "blas" },
     ]
 }

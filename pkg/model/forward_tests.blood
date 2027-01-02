@@ -1481,3 +1481,45 @@ test "the logits row a stream hands back is the row its last id was chosen from"
         }
     }
 }
+
+/// The fixture the sweep entry "the row handed back is the last position's, not the first" needs, and
+/// it is written to say so if it cannot see anything: a run of one length and a run of two, same prompt,
+/// same seed, must hand back **different** rows. If they match, the case fails rather than passing on a
+/// coincidence -- which is the softmax lesson applied here: check what the mutation can reach before
+/// claiming the assertion.
+test "the logits row a stream hands back tracks the position it ran to" {
+    provide { std.sys.SystemFs, blas.Ref } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let a: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
+        let b: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
+        let .Some(one) = grant("seed one", mut a, "seed", N_EMBD) else { assert false }
+        let .Some(two) = grant("seed two", mut b, "seed", N_EMBD) else { assert false }
+        write_row("seed one", mut a, one, ramp(N_EMBD).view_linear())
+        write_row("seed two", mut b, two, ramp(N_EMBD).view_linear())
+        let k1: Vec<tensor.SlotId> = cache_slots("k one", mut a, m, "attn_keys", 3u64)?
+        let v1: Vec<tensor.SlotId> = cache_slots("v one", mut a, m, "attn_values", 3u64)?
+        let k2: Vec<tensor.SlotId> = cache_slots("k two", mut b, m, "attn_keys", 3u64)?
+        let v2: Vec<tensor.SlotId> = cache_slots("v two", mut b, m, "attn_values", 3u64)?
+        let one: Vec<f32> = Vec.new<f32>()
+        let two: Vec<f32> = Vec.new<f32>()
+        match generate(mut a, m, [5u64], 1u64, .Walk, k1.view_linear(), v1.view_linear())? {
+            .Ok { ids: _, logits } => { one = logits }
+            .Refused { why, key } => { std.r#test.fail_msg("one step refused ${key}: ${std.text.show(why)}") },
+        }
+        match generate(mut b, m, [5u64], 2u64, .Walk, k2.view_linear(), v2.view_linear())? {
+            .Ok { ids: _, logits } => { two = logits }
+            .Refused { why, key } => { std.r#test.fail_msg("two steps refused ${key}: ${std.text.show(why)}") },
+        }
+        assert one.len() == m.card.vocab
+        assert two.len() == m.card.vocab
+        let differ: bool = false
+        for i: u64 in 0u64..one.len() {
+            if std.f32.to_bits(one[i]) != std.f32.to_bits(two[i]) { differ = true }
+        }
+        if !differ {
+            std.r#test.fail_msg(
+                "one step and two steps hand back an identical logits row: no case here can say which position the row came from"
+            )
+        }
+    }
+}

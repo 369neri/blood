@@ -26,7 +26,18 @@ namespace model
 /// Which owner of the row question a projection runs over. `Seam` asks the seam for one row at a time;
 /// `Walk` reads the project's own packed walk. Both call the same `pkg/quant` decoder, which is why
 /// agreeing here is a claim about the byte ranges, not about decoding.
-pub enum RowPath { Seam, Walk }
+///
+/// `Bound` is the third owner, and it is a **witness, not a kernel**: it hands the decoder the whole
+/// declared span and asks the `blas.Blas` service for one multiply (`ops::matvec_bound`), holding the
+/// weights as `f32` -- 8x the packed bytes, the cost the Q4_K flavor exists to refuse. It exists so the
+/// two paths that share a decoder and a summation cannot defend each other (measured on `pkg/ops`' first
+/// sweep: an agreement gate is blind to anything the shared arithmetic gets wrong).
+///
+/// What this enum cannot prove, stated rather than hidden: **a case that compares two paths cannot say
+/// which path ran.** Pointing `.Bound` at `ops::matvec_fused` leaves every agreement green. What pins the
+/// bound arm's arithmetic is that arm's own table (`ops/ops-guard-sweep.py`: the whole span, the dims, the
+/// leading dimension), never the stream case. See the named non-gates in `ops/model-guard-sweep.py`.
+pub enum RowPath { Seam, Walk, Bound }
 
 /// Why a projection produced nothing. Every arm names the tensor or the figures the caller can act on.
 @derive(Eq, Show)
@@ -80,7 +91,7 @@ pub fn projection_named(
     x: tensor.SlotId,
     y: tensor.SlotId,
     path: RowPath
-) -> ProjOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> ProjOutcome needs { std.sys.Fs, blas.Blas } fails { std.sys.IoError } {
     let .Some(w) = tensor_view(m, weight) else {
         return .Refused { why: .AbsentView { why: .Absent }, key: weight.clone() }
     }
@@ -99,7 +110,7 @@ pub fn projection(
     x: tensor.SlotId,
     y: tensor.SlotId,
     path: RowPath
-) -> ProjOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> ProjOutcome needs { std.sys.Fs, blas.Blas } fails { std.sys.IoError } {
     match row_stage(mut ws, m, w, x, y, path)? {
         .Fault { why, key } => return .Refused { why: .OpFault { why: why }, key: key },
         .Ran { rows } => return add_bias(mut ws, m, b, y, rows)?,
@@ -120,10 +131,11 @@ priv fn row_stage(
     x: tensor.SlotId,
     y: tensor.SlotId,
     path: RowPath
-) -> MatvecStage needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> MatvecStage needs { std.sys.Fs, blas.Blas } fails { std.sys.IoError } {
     let out: ops.MatvecOutcome = match path {
         .Seam => ops.matvec_reference(mut ws, m, w, x, y)?,
         .Walk => ops.matvec_fused(mut ws, m, w, x, y)?,
+        .Bound => ops.matvec_bound(mut ws, m, w, x, y)?,
     }
     return match out {
         .Ok { rows, written: _ } => .Ran { rows: rows },
@@ -321,7 +333,7 @@ pub fn attention_round(
     kcache: tensor.SlotId,
     vcache: tensor.SlotId,
     path: RowPath
-) -> StepOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> StepOutcome needs { std.sys.Fs, blas.Blas } fails { std.sys.IoError } {
     let card: decode.Card = m.card
     let dim: u64 = card.head_dim
     let qname: str = tensor_name(layer, "attn_q.weight")
@@ -522,7 +534,7 @@ pub fn projection_no_bias(
     x: tensor.SlotId,
     y: tensor.SlotId,
     path: RowPath
-) -> ProjOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> ProjOutcome needs { std.sys.Fs, blas.Blas } fails { std.sys.IoError } {
     return match row_stage(mut ws, m, w, x, y, path)? {
         .Fault { why, key } => .Refused { why: .OpFault { why: why }, key: key },
         .Ran { rows } => .Ok { rows: rows, written: rows },
@@ -573,7 +585,7 @@ pub fn block_forward(
     kcache: tensor.SlotId,
     vcache: tensor.SlotId,
     path: RowPath
-) -> BlockOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> BlockOutcome needs { std.sys.Fs, blas.Blas } fails { std.sys.IoError } {
     let xrow: Vec<f32> = match tensor.row_of(ws, x) {
         .Ok { values } => values,
         .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: "x" },
@@ -809,8 +821,13 @@ pub enum GenRefusal {
 
 @derive(Eq, Show)
 pub enum GenOutcome {
-    /// The continuation: `steps` ids, every one below the card's vocab.
-    Ok { ids: Vec<u64> },
+    /// The continuation: `steps` ids, every one below the card's vocab, plus the logits row the **last**
+    /// of them was chosen from. That row is product, not test scaffolding: greedy is one sampler, and
+    /// M4's sampler (temperature, top-k, top-p, min-p, penalties) consumes exactly this row. It is also
+    /// the strongest thing a stream comparison can read -- this artifact's ids take two values across all
+    /// 64 prompts, so ids alone would compare a channel nearly too coarse to tell the paths apart.
+    /// With no emission (`steps == 0`) there is no such row and the field is empty.
+    Ok { ids: Vec<u64>, logits: Vec<f32> },
     Refused { why: GenRefusal, key: str },
 }
 
@@ -842,7 +859,7 @@ pub fn generate(
     path: RowPath,
     kcaches: [tensor.SlotId],
     vcaches: [tensor.SlotId]
-) -> GenOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> GenOutcome needs { std.sys.Fs, blas.Blas } fails { std.sys.IoError } {
     let vocab: u64 = m.card.vocab
     let hidden: u64 = m.card.n_embd
     if prompt.len() == 0u64 {
@@ -899,6 +916,10 @@ pub fn generate(
     }
 
     let ids: Vec<u64> = Vec.new<u64>()
+    // The row the last emitted id was chosen from, handed back with the ids (see `GenOutcome`). It is
+    // moved out of the slot read below rather than re-read after the sampler borrows it: one read, and
+    // the sampler's borrow ends before the next position overwrites the slot.
+    let last_logits: Vec<f32> = Vec.new<f32>()
     let embname: str = "token_embd.weight"
     let oname: str = "output_norm.weight"
     let last: u64 = 0u64
@@ -985,7 +1006,8 @@ pub fn generate(
                     }
                     match tensor.row_of(ws, ls) {
                         .Ok { values } => {
-                            match greedy.greedy_token(values.view_linear()) {
+                            last_logits = values
+                            match greedy.greedy_token(last_logits.view_linear()) {
                                 .Ok { token } => {
                                     last = token
                                     ids.push(token)
@@ -1001,5 +1023,5 @@ pub fn generate(
             }
         }
     }
-    return .Ok { ids: ids }
+    return .Ok { ids: ids, logits: last_logits }
 }
