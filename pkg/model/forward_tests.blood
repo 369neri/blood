@@ -382,8 +382,14 @@ priv fn paint_row(
 /// A row of a 1-D weight tensor, read the way the seam reads it (not through the forward's helper, so a
 /// case cannot agree with the code under test).
 priv fn gain_row(label: str, m: seam.Model, name: str) -> Vec<f32> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    return gain_row_at(label, m, name, 0u64)?
+}
+
+/// Row `row` of a weight tensor, read straight from the seam. The row matters: a hand path that read a
+/// different embedding row than the stream would be comparing two different inputs.
+priv fn gain_row_at(label: str, m: seam.Model, name: str, row: u64) -> Vec<f32> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
     let .Some(v) = view_of(label, m, name) else { return Vec.new<f32>() }
-    match seam.row_weights(m, v, 0u64)? {
+    match seam.row_weights(m, v, row)? {
         .Ok { weights } => weights,
         .Refused { why } => {
             std.r#test.fail_msg("${label}: ${name} refused its row: ${std.text.show(why)}")
@@ -836,6 +842,257 @@ test "the block normalizes the row it feeds the round, in the cache it writes" {
             std.r#test.fail_msg(
                 "the block wrote the same key row as a round fed the unnormalized row: the norm is not load-bearing here"
             )
+        }
+    }
+}
+
+// --------------------------------------------------------------------------------
+// 5a-iii-b: the token stream. embedding row -> every block -> output_norm -> tied
+// token_embd logits -> greedy_token, and the id fed back for the next step.
+//
+// The gate is the STREAM, not the logits: bit-for-bit holds at dequant (gated long ago) and
+// cannot be owed after a multiply, so what has to agree between the seam's rows and our own
+// walk is the sequence of ids the artifact produces.
+// --------------------------------------------------------------------------------
+
+test "the same prompt answers the same ids through the seam's rows and through our own walk" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let a: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
+        let b: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
+        let .Some(one) = grant("one", mut a, "one", N_EMBD) else { assert false }
+        let .Some(two) = grant("two", mut b, "two", N_EMBD) else { assert false }
+        write_row("seed a", mut a, one, ramp(N_EMBD).view_linear())
+        write_row("seed b", mut b, two, ramp(N_EMBD).view_linear())
+        let left: Vec<u64> = match generate(mut a, m, [7u64, 3u64], 3u64, .Seam)? {
+            .Ok { ids } => ids,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("the seam stream refused ${key}: ${std.text.show(why)}")
+                Vec.new<u64>()
+            },
+        }
+        let right: Vec<u64> = match generate(mut b, m, [7u64, 3u64], 3u64, .Walk)? {
+            .Ok { ids } => ids,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("the walk stream refused ${key}: ${std.text.show(why)}")
+                Vec.new<u64>()
+            },
+        }
+        assert left.len() == 3u64
+        assert right.len() == 3u64
+        for i: u64 in 0u64..left.len() {
+            if left[i] != right[i] {
+                std.r#test.fail_msg("step ${i}: the seam answered ${left[i]} and the walk answered ${right[i]}")
+            }
+            if left[i] >= m.card.vocab {
+                std.r#test.fail_msg("step ${i}: id ${left[i]} is outside a vocab of ${m.card.vocab}")
+            }
+        }
+    }
+}
+
+test "a fresh workspace answers the same ids, so nothing leaks between streams" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let a: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
+        let b: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
+        let .Some(one) = grant("one", mut a, "one", N_EMBD) else { assert false }
+        let .Some(two) = grant("two", mut b, "two", N_EMBD) else { assert false }
+        write_row("seed a", mut a, one, ramp(N_EMBD).view_linear())
+        write_row("seed b", mut b, two, ramp(N_EMBD).view_linear())
+        let first: Vec<u64> = match generate(mut a, m, [1u64, 1u64, 1u64], 2u64, .Seam)? {
+            .Ok { ids } => ids,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("first stream refused ${key}: ${std.text.show(why)}")
+                Vec.new<u64>()
+            },
+        }
+        let again: Vec<u64> = match generate(mut b, m, [1u64, 1u64, 1u64], 2u64, .Seam)? {
+            .Ok { ids } => ids,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("second stream refused ${key}: ${std.text.show(why)}")
+                Vec.new<u64>()
+            },
+        }
+        assert again.len() == first.len()
+        for i: u64 in 0u64..first.len() {
+            if first[i] != again[i] {
+                std.r#test.fail_msg("step ${i}: ${first[i]} then ${again[i]} - one stream saw the other's state")
+            }
+        }
+    }
+}
+
+test "a prompt id outside the card's vocab is refused with both figures" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        assert m.card.vocab == 64u64
+        let ws: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
+        let .Some(one) = grant("one", mut ws, "one", N_EMBD) else { assert false }
+        write_row("seed", mut ws, one, ramp(N_EMBD).view_linear())
+        match generate(mut ws, m, [7u64, 64u64], 1u64, .Seam)? {
+            .Ok { ids } => {
+                std.r#test.fail_msg("id 64 answered in a vocab of ${m.card.vocab}: ${ids.len()} ids")
+            },
+            .Refused { why, key: _ } => {
+                match why {
+                    .BeyondVocab { id: i, vocab: v } => {
+                        assert i == 64u64
+                        assert v == 64u64
+                    },
+                    _ => { std.r#test.fail_msg("wrong refusal: ${std.text.show(why)}") },
+                }
+            },
+        }
+    }
+}
+
+test "the logits the stream reads are one number per vocab entry" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
+        let .Some(one) = grant("one", mut ws, "one", N_EMBD) else { assert false }
+        write_row("seed", mut ws, one, ramp(N_EMBD).view_linear())
+        let ids: Vec<u64> = match generate(mut ws, m, [42u64], 4u64, .Seam)? {
+            .Ok { ids } => ids,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("the stream refused ${key}: ${std.text.show(why)}")
+                Vec.new<u64>()
+            },
+        }
+        assert ids.len() == 4u64
+        let finite_ids: bool = true
+        for i: u64 in 0u64..ids.len() {
+            if ids[i] >= m.card.vocab { finite_ids = false }
+        }
+        if !finite_ids { std.r#test.fail_msg("an id landed outside the vocab") }
+    }
+}
+
+/// The stream feeds its own output back as the next input. A run of two steps must answer the same
+/// second id as a run whose prompt already carries the first emitted id -- otherwise the feedback row
+/// is not the id that was emitted (an always-zero row, or the prompt's last id repeated, passes every
+/// agreement case in this file, because both row paths make the same substitution).
+test "the id the stream feeds back is the id it emitted" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let a: tensor.Workspace = tensor.with_capacity(500u64 * N_EMBD)
+        let b: tensor.Workspace = tensor.with_capacity(500u64 * N_EMBD)
+        let .Some(one) = grant("one", mut a, "one", N_EMBD) else { assert false }
+        let .Some(two) = grant("two", mut b, "two", N_EMBD) else { assert false }
+        write_row("seed a", mut a, one, ramp(N_EMBD).view_linear())
+        write_row("seed b", mut b, two, ramp(N_EMBD).view_linear())
+        let two_steps: Vec<u64> = match generate(mut a, m, [9u64, 2u64], 2u64, .Seam)? {
+            .Ok { ids } => ids,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("two-step stream refused ${key}: ${std.text.show(why)}")
+                Vec.new<u64>()
+            },
+        }
+        assert two_steps.len() == 2u64
+        let explicit: Vec<u64> = match generate(mut b, m, [9u64, 2u64, two_steps[0u64]], 1u64, .Seam)? {
+            .Ok { ids } => ids,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("explicit-prompt stream refused ${key}: ${std.text.show(why)}")
+                Vec.new<u64>()
+            },
+        }
+        assert explicit.len() == 1u64
+        if two_steps[1u64] != explicit[0u64] {
+            std.r#test.fail_msg(
+                "feeding back ${two_steps[0u64]} gave ${explicit[0u64]}, but the stream's own second step gave ${two_steps[1u64]}"
+            )
+        }
+    }
+}
+
+// A gate tried and found unavailable on this artifact, kept so it is not re-written: "two different
+// prompts must answer different continuations". Measured at this pin, prompts 3 and 41 both answer
+// 53,53,53 -- with random q4_K weights over a 64-token vocabulary the argmax here is a fixed point, so a
+// non-collision case cannot be broken, and a case that cannot be broken is not a gate. Which embedding
+// row the stream reads is pinned instead by the hand-built case below, which reads the same row through
+// the seam and must reach the same id, so "always read row 0" fails there.
+/// The emitted id must be the winner of the logits this case builds by hand: `output_norm` gains, then
+/// the SAME `token_embd` tensor read as `vocab` rows. If the stream skipped the norm, tied itself to a
+/// different tensor, or ranked a row that is not the vocabulary, the id stops matching this one.
+test "the emitted id is the winner of the logits this case builds by hand" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(500u64 * N_EMBD)
+        let .Some(one) = grant("one", mut ws, "one", N_EMBD) else { assert false }
+        write_row("seed", mut ws, one, ramp(N_EMBD).view_linear())
+        let got: Vec<u64> = match generate(mut ws, m, [11u64], 1u64, .Seam)? {
+            .Ok { ids } => ids,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("the stream refused ${key}: ${std.text.show(why)}")
+                Vec.new<u64>()
+            },
+        }
+        assert got.len() == 1u64
+
+        // Hand path: embedding row -> both blocks -> output_norm -> token_embd rows -> argmax.
+        let emb: Vec<f32> = gain_row_at("token_embd", m, "token_embd.weight", 11u64)?
+        if emb.len() != N_EMBD {
+            std.r#test.fail_msg("token_embd row 11 holds ${emb.len()} numbers, not one per hidden element")
+        }
+        let .Some(xs) = grant("hand x slot", mut ws, "hand.x", N_EMBD) else { assert false }
+        write_row("hand x", mut ws, xs, emb.view_linear())
+        let .Some(kc) = grant("hk", mut ws, "hand.k", cache_len(1u64)) else { assert false }
+        let .Some(vc) = grant("hv", mut ws, "hand.v", cache_len(1u64)) else { assert false }
+        let b0: Vec<f32> = match block_forward(mut ws, m, "0", 0u64, 1u64, xs, kc, vc, .Seam)? {
+            .Ok { values } => values,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("hand block 0 refused ${key}: ${std.text.show(why)}")
+                Vec.new<f32>()
+            },
+        }
+        write_row("hand x after blk0", mut ws, xs, b0.view_linear())
+        let .Some(kc1) = grant("hk1", mut ws, "hand.k1", cache_len(1u64)) else { assert false }
+        let .Some(vc1) = grant("hv1", mut ws, "hand.v1", cache_len(1u64)) else { assert false }
+        let b1: Vec<f32> = match block_forward(mut ws, m, "1", 0u64, 1u64, xs, kc1, vc1, .Seam)? {
+            .Ok { values } => values,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("hand block 1 refused ${key}: ${std.text.show(why)}")
+                Vec.new<f32>()
+            },
+        }
+        let og: Vec<f32> = gain_row("output_norm", m, "output_norm.weight")?
+        let hn: Vec<f32> = match rmsnorm(b1.view_linear(), og.view_linear(), m.card.rms_eps) {
+            .Ok { values } => values,
+            .Refused { why } => { std.r#test.fail_msg("output norm refused: ${std.text.show(why)}"); Vec.new<f32>() },
+        }
+        let .Some(hs) = grant("hn", mut ws, "hand.normed", hn.len()) else { assert false }
+        write_row("hand normed", mut ws, hs, hn.view_linear())
+        let .Some(tv) = view_of("token_embd", m, "token_embd.weight") else { assert false }
+        let .Some(hls) = grant("hl", mut ws, "hand.logits", m.card.vocab) else { assert false }
+        match projection_no_bias(mut ws, m, tv, hs, hls, .Seam)? {
+            .Ok { rows, written: _ } => { assert rows == m.card.vocab },
+            .Refused { why, key } => { std.r#test.fail_msg("hand logits refused ${key}: ${std.text.show(why)}") },
+        }
+        let logits: Vec<f32> = read_row("hand logits", ws, hls)
+        let best: u64 = 0u64
+        for i: u64 in 1u64..logits.len() {
+            if logits[i] > logits[best] { best = i }
+        }
+        if best != got[0u64] {
+            std.r#test.fail_msg("the hand logits rank token ${best}; the stream answered ${got[0u64]}")
+        }
+    }
+}
+
+/// No prompt means no first input row, and an invented one would be a prompt the caller never gave.
+test "a stream with no prompt is refused rather than started from an invented row" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(200u64 * N_EMBD)
+        match generate(mut ws, m, [], 2u64, .Seam)? {
+            .Ok { ids } => { std.r#test.fail_msg("an empty prompt answered ${ids.len()} ids") },
+            .Refused { why, key } => {
+                match why {
+                    .NoInput => { assert key == "prompt" },
+                    _ => { std.r#test.fail_msg("wrong refusal: ${std.text.show(why)}") },
+                }
+            },
         }
     }
 }

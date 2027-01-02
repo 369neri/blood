@@ -1,8 +1,8 @@
 /// The forward, in the shape the plan's action (5) describes. This file is step **5a-i**: one projection
-/// through the artifact — `y = W·x + b` — offered over both owners of the row question, and written into
+/// through the artifact â€” `y = WÂ·x + b` â€” offered over both owners of the row question, and written into
 /// the workspace's slots.
 ///
-/// Why a projection is its own step rather than a line inside `generate`: it is where three owners meet —
+/// Why a projection is its own step rather than a line inside `generate`: it is where three owners meet â€”
 /// `pkg/seam` (which bytes answer for row *r*), `pkg/ops` (the two walks over those bytes) and
 /// `pkg/tensor` (the slot the result lands in). Every one of them can be crossed without producing an
 /// error: a bias added at the wrong index still gives 256 finite numbers, a missing bias gives numbers
@@ -14,12 +14,12 @@
 /// zero, misalign it and it is shifted, take the bias from another tensor and it is a different vector.
 ///
 /// One structural rule runs through this file, because the guard sweep depends on it: **each decision is
-/// written once.** The row question is a parameter (`RowPath`), not two near-copies of a body — the first
+/// written once.** The row question is a parameter (`RowPath`), not two near-copies of a body â€” the first
 /// draft of this file had two wrappers that each repeated the absent-view refusal, and the sweep table
 /// could only have broken one of them. A refusal that exists twice is a refusal half gated.
 ///
 /// What 5a-i deliberately does not have: no head splitting, no cache, no layers, no logits, no token.
-/// Those are 5a-ii and 5a-iii, and their refusals are not written here — a refusal whose path does not
+/// Those are 5a-ii and 5a-iii, and their refusals are not written here â€” a refusal whose path does not
 /// exist cannot be gated, and this trail does not write decorative guards.
 namespace model
 
@@ -69,7 +69,7 @@ pub fn tensor_view(m: seam.Model, name: str) -> Option<seam.View> {
     }
 }
 
-/// `y = W·x + b` over tensors the card names. The names are resolved here so that a tensor the card does
+/// `y = WÂ·x + b` over tensors the card names. The names are resolved here so that a tensor the card does
 /// not promise is refused **by name**: a caller that resolved the view itself would have to keep the name
 /// alive beside a `None`, and the tempting answer to a `None` is an empty vector.
 pub fn projection_named(
@@ -90,7 +90,7 @@ pub fn projection_named(
     return projection(mut ws, m, w, b, x, y, path)?
 }
 
-/// `y = W·x + b` over views the caller already holds.
+/// `y = WÂ·x + b` over views the caller already holds.
 pub fn projection(
     mut ws: tensor.Workspace,
     m: seam.Model,
@@ -498,15 +498,21 @@ priv enum RowGet {
 }
 
 priv fn weight_row(m: seam.Model, name: str) -> RowGet needs { std.sys.Fs } fails { std.sys.IoError } {
+    return weight_row_at(m, name, 0u64)?
+}
+
+/// Row `row` of a named weight tensor. The embedding lookup and every norm's gains go through this one
+/// function: two readers of weight rows would be two places for a row index to be wrong.
+priv fn weight_row_at(m: seam.Model, name: str, row: u64) -> RowGet needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(v) = tensor_view(m, name.clone()) else { return .Absent { key: name.clone() } }
-    return match seam.row_weights(m, v, 0u64)? {
+    return match seam.row_weights(m, v, row)? {
         .Ok { weights } => .Got { values: weights },
         .Refused { why } => .RowFault { why: why, key: name.clone() },
         .NoRow { why } => .DecodeFault { why: why, key: name.clone() },
     }
 }
 
-/// `y = W�x` for a tensor the artifact carries without a bias row. `qwen2` has biases on `q`, `k` and `v`
+/// `y = Wï¿½x` for a tensor the artifact carries without a bias row. `qwen2` has biases on `q`, `k` and `v`
 /// and **none** on the attention output or the FFN matrices, and inventing a zero row there would be a
 /// second, quieter way to add something that is not in the file.
 pub fn projection_no_bias(
@@ -752,4 +758,219 @@ pub fn block_forward(
         .Refused { why } => return .Refused { why: .Fault { why: why }, key: dname },
     }
     return .Ok { rows: y.len(), values: y }
+}
+
+// --------------------------------------------------------------------------------
+// 5a-iii-b: the token stream.
+//
+// embedding row -> every block of the card -> output_norm -> the TIED token_embd projection -> greedy.
+// The gate is the sequence of ids, not the logits: bit-for-bit holds at dequant (gated in `pkg/quant`)
+// and cannot be owed after a multiply, so what the two row paths must answer identically is the stream.
+//
+// The logits are the same tensor as the embedding, read the other way: `token_embd.weight` has no
+// separate `output.weight` in this artifact, and tying them is the artifact's arrangement, not a
+// convenience. If it were wrong the two reads would disagree with the file, not with each other.
+// --------------------------------------------------------------------------------
+
+/// Why the stream produced no ids.
+@derive(Eq, Show)
+pub enum GenRefusal {
+    /// A prompt id at or past the card's vocab. Reading whatever bytes sit at that row would be a model
+    /// that is not in this file, so it is refused rather than clamped.
+    BeyondVocab { id: u64, vocab: u64 },
+    /// Nothing to run: with no prompt there is no first input row, and an invented one would be a prompt
+    /// the caller never gave.
+    NoInput,
+    AbsentWeight { name: str },
+    RowFault { why: seam.SeamRefusal, name: str },
+    DecodeFault { why: quant.RowRefusal, name: str },
+    /// The embedding row is not one number per hidden element.
+    EmbedExtent { got: u64, want: u64 },
+    /// The logits row is not one number per vocab entry -- greedy would then rank a row that is not the
+    /// model's vocabulary.
+    LogitsExtent { got: u64, want: u64 },
+    /// A block refused, with the block's own reason and figures.
+    Block { why: BlockRefusal },
+    /// The formula layer refused.
+    Fault { why: ModelRefusal },
+    /// A projection refused (the tied logits, or one inside a block), with the op's own reason.
+    Proj { why: FwdRefusal },
+    DeadSlot { index: u64 },
+    NoRoom { name: str, wanted: u64, remaining: u64 },
+    /// greedy was handed an empty row, or a row with a non-finite number at `at`.
+    LogitsEmpty,
+    Poisoned { at: u64 },
+}
+
+@derive(Eq, Show)
+pub enum GenOutcome {
+    /// The continuation: `steps` ids, every one below the card's vocab.
+    Ok { ids: Vec<u64> },
+    Refused { why: GenRefusal, key: str },
+}
+
+/// One run of the artifact: the prompt through every block, then `steps` greedy continuations, each fed
+/// back as the next input. Caches are allocated once, for every position the run will reach.
+pub fn generate(
+    mut ws: tensor.Workspace,
+    m: seam.Model,
+    prompt: [u64],
+    steps: u64,
+    path: RowPath
+) -> GenOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let vocab: u64 = m.card.vocab
+    let hidden: u64 = m.card.n_embd
+    if prompt.len() == 0u64 {
+        return .Refused { why: .NoInput, key: "prompt" }
+    }
+    // Every id is checked against the card before a byte of weights is read: a row index past the
+    // vocabulary must not become "whatever the file has at that offset".
+    for i: u64 in 0u64..prompt.len() {
+        if prompt[i] >= vocab {
+            return .Refused { why: .BeyondVocab { id: prompt[i], vocab: vocab }, key: "token_embd.weight" }
+        }
+    }
+
+    // Positions the run reaches: the prompt, minus the last prompt position (it emits rather than feeds
+    // forward), plus one per step.
+    let run_len: u64 = prompt.len() + steps - 1u64
+    if steps == 0u64 { run_len = prompt.len() }
+    let span: u64 = m.card.n_kv_head * run_len * m.card.head_dim
+
+    let kslots: Vec<tensor.SlotId> = Vec.new<tensor.SlotId>()
+    let vslots: Vec<tensor.SlotId> = Vec.new<tensor.SlotId>()
+    for l: u64 in 0u64..m.card.n_layer {
+        match grant_slot(mut ws, "gen.kcache", span) {
+            .Got { slot } => { kslots.push(slot) },
+            .Out { name, wanted, remaining } => {
+                return .Refused { why: .NoRoom { name: name.clone(), wanted: wanted, remaining: remaining }, key: name }
+            },
+        }
+        match grant_slot(mut ws, "gen.vcache", span) {
+            .Got { slot } => { vslots.push(slot) },
+            .Out { name, wanted, remaining } => {
+                return .Refused { why: .NoRoom { name: name.clone(), wanted: wanted, remaining: remaining }, key: name }
+            },
+        }
+    }
+    let xs: tensor.SlotId = match grant_slot(mut ws, "gen.x", hidden) {
+        .Got { slot } => slot,
+        .Out { name, wanted, remaining } => {
+            return .Refused { why: .NoRoom { name: name.clone(), wanted: wanted, remaining: remaining }, key: name }
+        },
+    }
+    let ns: tensor.SlotId = match grant_slot(mut ws, "gen.normed", hidden) {
+        .Got { slot } => slot,
+        .Out { name, wanted, remaining } => {
+            return .Refused { why: .NoRoom { name: name.clone(), wanted: wanted, remaining: remaining }, key: name }
+        },
+    }
+    let ls: tensor.SlotId = match grant_slot(mut ws, "gen.logits", vocab) {
+        .Got { slot } => slot,
+        .Out { name, wanted, remaining } => {
+            return .Refused { why: .NoRoom { name: name.clone(), wanted: wanted, remaining: remaining }, key: name }
+        },
+    }
+
+    let ids: Vec<u64> = Vec.new<u64>()
+    let embname: str = "token_embd.weight"
+    let oname: str = "output_norm.weight"
+    let last: u64 = 0u64
+    for pos: u64 in 0u64..run_len {
+        // (1) the input row is the embedding of this position's id -- the prompt's id, or the id the
+        // previous position emitted.
+        let id: u64 = if pos < prompt.len() { prompt[pos] } else { last }
+        match weight_row_at(m, embname, id)? {
+            .Got { values } => {
+                if values.len() != hidden {
+                    return .Refused {
+                        why: .EmbedExtent { got: values.len(), want: hidden }, key: embname,
+                    }
+                }
+                match tensor.store(mut ws, xs, values.view_linear()) {
+                    .Ok { written: _ } => {},
+                    .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: embname },
+                    .WrongExtent { name, expected, got } => return .Refused {
+                        why: .EmbedExtent { got: got, want: expected }, key: name,
+                    },
+                }
+            },
+            .Absent { key } => return .Refused { why: .AbsentWeight { name: key.clone() }, key: key },
+            .RowFault { why, key } => return .Refused { why: .RowFault { why: why, name: key.clone() }, key: key },
+            .DecodeFault { why, key } => return .Refused {
+                why: .DecodeFault { why: why, name: key.clone() }, key: key,
+            },
+        }
+
+        // (2) every block of the card, in order, each reading and writing its own cache rows.
+        for l: u64 in 0u64..m.card.n_layer {
+            match block_forward(mut ws, m, std.text.show(l), pos, run_len, xs, kslots[l], vslots[l], path)? {
+                .Ok { rows: _, values } => {
+                    match tensor.store(mut ws, xs, values.view_linear()) {
+                        .Ok { written: _ } => {},
+                        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: "blk" },
+                        .WrongExtent { name, expected, got } => return .Refused {
+                            why: .EmbedExtent { got: got, want: expected }, key: name,
+                        },
+                    }
+                },
+                .Refused { why, key } => return .Refused { why: .Block { why: why }, key: key },
+            }
+        }
+
+        // (3) a token, once the prompt is exhausted. The tied projection: the same tensor the embedding
+        // came from, read as `vocab` rows.
+        if pos + 1u64 >= prompt.len() && ids.len() < steps {
+            match weight_row(m, oname.clone())? {
+                .Got { values } => {
+                    let xrow: Vec<f32> = match tensor.row_of(ws, xs) {
+                        .Ok { values } => values,
+                        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: oname },
+                    }
+                    match rmsnorm(xrow.view_linear(), values.view_linear(), m.card.rms_eps) {
+                        .Ok { values } => {
+                            match tensor.store(mut ws, ns, values.view_linear()) {
+                                .Ok { written: _ } => {},
+                                .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: oname },
+                                .WrongExtent { name, expected, got } => return .Refused {
+                                    why: .Fault { why: .NormExtent { got: got, want: expected } }, key: name,
+                                },
+                            }
+                        },
+                        .Refused { why } => return .Refused { why: .Fault { why: why }, key: oname },
+                    }
+                },
+                .Absent { key } => return .Refused { why: .AbsentWeight { name: key.clone() }, key: key },
+                .RowFault { why, key } => return .Refused { why: .RowFault { why: why, name: key.clone() }, key: key },
+                .DecodeFault { why, key } => return .Refused {
+                    why: .DecodeFault { why: why, name: key.clone() }, key: key,
+                },
+            }
+            let .Some(tv) = tensor_view(m, embname.clone()) else {
+                return .Refused { why: .AbsentWeight { name: embname.clone() }, key: embname.clone() }
+            }
+            match projection_no_bias(mut ws, m, tv, ns, ls, path)? {
+                .Ok { rows, written: _ } => {
+                    if rows != vocab {
+                        return .Refused { why: .LogitsExtent { got: rows, want: vocab }, key: embname }
+                    }
+                    match tensor.row_of(ws, ls) {
+                        .Ok { values } => {
+                            match greedy.greedy_token(values.view_linear()) {
+                                .Ok { token } => {
+                                    last = token
+                                    ids.push(token)
+                                },
+                                .Empty => return .Refused { why: .LogitsEmpty, key: embname },
+                                .Poisoned { at } => return .Refused { why: .Poisoned { at: at }, key: embname },
+                            }
+                        },
+                        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: embname },
+                    }
+                },
+                .Refused { why, key } => return .Refused { why: .Proj { why: why }, key: key },
+            }
+        }
+    }
+    return .Ok { ids: ids }
 }

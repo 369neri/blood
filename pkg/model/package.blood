@@ -48,5 +48,6 @@ Package {
         Dep { name: "tensor" },
         Dep { name: "quant" },
         Dep { name: "decode" },
+        Dep { name: "greedy" },
     ]
 }
