@@ -372,6 +372,11 @@ priv fn few_slots(mut ws: tensor.Workspace, m: seam.Model, tag: str, n: u64, run
 /// bit-equal to either — summation order moves the last bit, which is exactly what the bias case learned
 /// the hard way. So the expectation comes from the other path, and what is under test is the decision the
 /// stream owns: **which position receives which id's row**, and whether the value row is stored unrotated.
+///
+/// The row fed to the value projection is the **normalized** input — `rmsnorm(x, blk.<l>.attn_norm.weight,
+/// card.rms_eps)` — because the round projects from the normalized slot, not from the block's input. The
+/// first draft of this helper projected the raw embedding row and went red at the first element; that was
+/// the case finding its own premise, and the normalization now belongs to the expectation.
 priv fn v_row_via_seam(
     label: str,
     m: seam.Model,
@@ -379,9 +384,17 @@ priv fn v_row_via_seam(
     id: u64
 ) -> Vec<f32> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
     let emb: Vec<f32> = gain_row_at("${label} embedding", m, "token_embd.weight", id)?
+    let gains: Vec<f32> = gain_row("${label} attn_norm", m, "blk.${std.text.show(layer)}.attn_norm.weight")?
+    let normed: Vec<f32> = match rmsnorm(emb.view_linear(), gains.view_linear(), m.card.rms_eps) {
+        .Ok { values } => values,
+        .Refused { why } => {
+            std.r#test.fail_msg("${label}: the attention norm refused: ${std.text.show(why)}")
+            Vec.new<f32>()
+        },
+    }
     let ws: tensor.Workspace = tensor.with_capacity(8u64 * N_EMBD)
     let .Some(xs) = grant("${label} x", mut ws, "vprobe.x", N_EMBD) else { return Vec.new<f32>() }
-    write_row("${label} x", mut ws, xs, emb.view_linear())
+    write_row("${label} x", mut ws, xs, normed.view_linear())
     let .Some(w) = view_of("${label} w", m, "blk.${std.text.show(layer)}.attn_v.weight") else { return Vec.new<f32>() }
     let .Some(b) = view_of("${label} b", m, "blk.${std.text.show(layer)}.attn_v.bias") else { return Vec.new<f32>() }
     let .Some(out) = grant("${label} out", mut ws, "vprobe.out", m.card.n_kv_head * m.card.head_dim) else { return Vec.new<f32>() }
@@ -942,8 +955,8 @@ test "the same prompt answers the same ids through the seam's rows and through o
         let .Some(two) = grant("two", mut b, "two", N_EMBD) else { assert false }
         write_row("seed a", mut a, one, ramp(N_EMBD).view_linear())
         write_row("seed b", mut b, two, ramp(N_EMBD).view_linear())
-        let lk: Vec<tensor.SlotId> = cache_slots("seam k", mut a, m, "attn_keys", 5u64)?
-        let lv: Vec<tensor.SlotId> = cache_slots("seam v", mut a, m, "attn_values", 5u64)?
+        let lk: Vec<tensor.SlotId> = cache_slots("seam k", mut a, m, "attn_keys", 4u64)?
+        let lv: Vec<tensor.SlotId> = cache_slots("seam v", mut a, m, "attn_values", 4u64)?
         let left: Vec<u64> = match generate(mut a, m, [7u64, 3u64], 3u64, .Seam, lk.view_linear(), lv.view_linear())? {
             .Ok { ids } => ids,
             .Refused { why, key } => {
@@ -951,8 +964,8 @@ test "the same prompt answers the same ids through the seam's rows and through o
                 Vec.new<u64>()
             },
         }
-        let rk: Vec<tensor.SlotId> = cache_slots("walk k", mut b, m, "attn_keys", 5u64)?
-        let rv: Vec<tensor.SlotId> = cache_slots("walk v", mut b, m, "attn_values", 5u64)?
+        let rk: Vec<tensor.SlotId> = cache_slots("walk k", mut b, m, "attn_keys", 4u64)?
+        let rv: Vec<tensor.SlotId> = cache_slots("walk v", mut b, m, "attn_values", 4u64)?
         let right: Vec<u64> = match generate(mut b, m, [7u64, 3u64], 3u64, .Walk, rk.view_linear(), rv.view_linear())? {
             .Ok { ids } => ids,
             .Refused { why, key } => {
@@ -1205,7 +1218,13 @@ test "a stream with no prompt is refused rather than started from an invented ro
 test "the value row a position holds belongs to the id that position was fed" {
     provide { std.sys.SystemFs } {
         let .Some(m) = tiny_model()? else { assert false }
-        assert m.card.n_kv_head == 1u64
+        // The card's own split, read rather than assumed. Measured at this pin: n_head 4, n_kv_head 2,
+        // head_dim 64 — an earlier draft of this case asserted n_kv_head == 1 and went red on the card,
+        // which is the cheaper way to learn it than a cache layout that quietly covers one group.
+        let groups: u64 = m.card.n_kv_head
+        let dim: u64 = m.card.head_dim
+        assert groups * dim == m.card.n_kv_head * m.card.head_dim
+        assert m.card.n_head * dim == m.card.n_embd
         let seen: u64 = 2u64
         let ws: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
         let .Some(one) = grant("seed", mut ws, "seed", N_EMBD) else { assert false }
@@ -1225,8 +1244,8 @@ test "the value row a position holds belongs to the id that position was fed" {
 
         let want0: Vec<f32> = v_row_via_seam("prompt id 9", m, 0u64, 9u64)?
         let want1: Vec<f32> = v_row_via_seam("emitted id", m, 0u64, emitted)?
-        if want0.len() != m.card.head_dim || want1.len() != m.card.head_dim {
-            std.r#test.fail_msg("a value row is not one number per key head dim")
+        if want0.len() != groups * dim || want1.len() != groups * dim {
+            std.r#test.fail_msg("a value row is not one number per key group per dim")
         }
         // Non-vacuity, measured rather than assumed: if the two positions expect the same row, this case
         // cannot see a substitution at all and has to say so.
@@ -1239,17 +1258,25 @@ test "the value row a position holds belongs to the id that position was fed" {
         }
 
         let slot0: Vec<f32> = read_row("layer 0 v", ws, vc[0u64])
-        if slot0.len() != m.card.n_kv_head * seen * m.card.head_dim {
+        if slot0.len() != groups * seen * dim {
             std.r#test.fail_msg("layer 0's cache holds ${slot0.len()}, not one row per position per key group")
         }
-        same_bits("position 0 (the prompt's id)", cache_at(slot0.view_linear(), 0u64, seen, m.card.head_dim, 0u64), want0.view_linear())
-        same_bits("position 1 (the id the stream fed back)", cache_at(slot0.view_linear(), 0u64, seen, m.card.head_dim, 1u64), want1.view_linear())
+        for g: u64 in 0u64..groups {
+            let want_g0: Vec<f32> = Vec.with_capacity(dim)
+            let want_g1: Vec<f32> = Vec.with_capacity(dim)
+            for i: u64 in 0u64..dim {
+                want_g0.push(want0[g * dim + i])
+                want_g1.push(want1[g * dim + i])
+            }
+            same_bits("layer 0 group ${g} position 0 (the prompt's id)", cache_at(slot0.view_linear(), g, seen, dim, 0u64), want_g0.view_linear())
+            same_bits("layer 0 group ${g} position 1 (the id the stream fed back)", cache_at(slot0.view_linear(), g, seen, dim, 1u64), want_g1.view_linear())
+        }
 
         // Each block writes its own memory: if one slot served both layers, block 1 would attend over
         // block 0's values, and the two layers' rows for the same position would match. They must not.
         let slot1: Vec<f32> = read_row("layer 1 v", ws, vc[1u64])
-        let l0: Vec<f32> = cache_at(slot0.view_linear(), 0u64, seen, m.card.head_dim, 1u64)
-        let l1: Vec<f32> = cache_at(slot1.view_linear(), 0u64, seen, m.card.head_dim, 1u64)
+        let l0: Vec<f32> = cache_at(slot0.view_linear(), 0u64, seen, dim, 1u64)
+        let l1: Vec<f32> = cache_at(slot1.view_linear(), 0u64, seen, dim, 1u64)
         let layers_differ: bool = false
         for i: u64 in 0u64..l0.len() {
             if std.f32.to_bits(l0[i]) != std.f32.to_bits(l1[i]) { layers_differ = true }

@@ -848,6 +848,24 @@ pub fn generate(
     if prompt.len() == 0u64 {
         return .Refused { why: .NoInput, key: "prompt" }
     }
+    // One cache slot per layer of the card, checked before a weight row is read. The *extent* of a cache
+    // slot is not checked here: that question belongs to the round that reads the rows it wrote
+    // (`attention_round`'s own refusal names the slot and both figures), and writing the same check twice
+    // is how a refusal ends up half gated. What is checked here is the one question only this function can
+    // ask: does the caller's array have one slot per layer of the card. Without it the loop below indexes
+    // past the array — which this language traps on, and a trap is not a refusal.
+    if kcaches.len() != m.card.n_layer {
+        return .Refused {
+            why: .CacheLayers { which: "k", got: kcaches.len(), want: m.card.n_layer },
+            key: "attn_keys",
+        }
+    }
+    if vcaches.len() != m.card.n_layer {
+        return .Refused {
+            why: .CacheLayers { which: "v", got: vcaches.len(), want: m.card.n_layer },
+            key: "attn_values",
+        }
+    }
     // Every id is checked against the card before a byte of weights is read: a row index past the
     // vocabulary must not become "whatever the file has at that offset".
     for i: u64 in 0u64..prompt.len() {
