@@ -121,7 +121,12 @@ priv fn prepare(ws: tensor.Workspace, x: tensor.SlotId, y: tensor.SlotId, v: sea
 /// One dot product, shared by both paths on purpose: the paths differ only in where the row came from.
 /// A second summation order would make their agreement a coincidence of arithmetic rather than a
 /// statement about bytes.
-priv fn dot(row: [f32], x: [f32]) -> f32 {
+///
+/// Public from the `pkg/model` slice for the same reason it is shared inside this one: attention scores
+/// must be summed in the order the matvec sums in, or "the two paths agree" stops being a statement
+/// about the bytes. A `pkg/model` that carried its own dot would be the second owner this trail
+/// refuses, and `pkg/model`'s cases stamp it so a change here cannot arrive silently.
+pub fn dot(row: [f32], x: [f32]) -> f32 {
     let acc: f32 = 0.0f32
     for i: u64 in 0u64..x.len() {
         acc = acc + row[i] * x[i]
