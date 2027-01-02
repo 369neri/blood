@@ -18,6 +18,7 @@ namespace ops
 priv const M3_TINY: str = "pkg/decode/fixtures/m3-tiny.gguf"
 priv const ATTN_Q: str = "blk.0.attn_q.weight"
 priv const TOKEN_EMBD: str = "token_embd.weight"
+priv const N_VOCAB: u64 = 64u64
 priv const N_EMBD: u64 = 256u64
 
 priv fn tiny_model() -> Option<seam.Model> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
@@ -260,3 +261,201 @@ test "a handle from a retired round names itself as retired, and names which han
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 5b (M3 milestone comparator), first slice: the bound math path exists as an op.
+//
+// The plan's M3 row names the gate: "the same artifact through our bound math path
+// vs our own kernels", and records that bit-for-bit is owed at dequant and is
+// meaningless after a multiply (accumulation order, SIMD repack and backend choice
+
+// move the low bits between implementations). The bar therefore depends on who answers the service:
+// bit-for-bit through the pure reference (measured exactly zero difference at this pin - see
+// `same_bits`), a stated tolerance through the vendor bound (measured in the program that runs it).
+// The exactness the stream owes is about ids, which are integers.
+//
+// `blas.Blas` is asked for, never named: the case decides who answers it. Every
+// case here answers it with `blas.Ref` (pure Blood), because at this pin a test may
+// provide a C service only from a package that declares the FFI capability
+// (measured: `service_wiring: cannot provide blas.cblas.Sys: package does not
+// declare capability .Ffi`). So `pkg/ops` stays FFI-free and the vendor leg
+// (`blas.cblas.Live`) runs in a program's `main`, which is where `q4kratio` already
+// puts it. That is a named gap in 5b, not a claim: no vendor-bound number is
+// recorded by these cases.
+// ---------------------------------------------------------------------------
+
+/// The bound path's agreement, at this pin, is **bit-for-bit** - and that is a measurement, not a
+/// preference. Probed at the pin against the pure-Blood service (`blas.Ref`), on both tracked tensors:
+/// `blk.0.attn_q.weight` (256x256, row magnitudes to 8700.223) and `token_embd.weight` (64x256, to
+/// 21.035227), worst absolute difference **0.0**, worst relative difference **0.0**. The reference sums
+/// a row in the same order our `dot` does, so no low bit moves, and a gate may demand the bits.
+///
+/// That is a fact about the pure reference, not about bound math in general: the plan records at M2 that
+/// a multiply's low bits belong to the implementation (accumulation order, SIMD repack, backend), which
+/// is why the **vendor** leg (`blas.cblas.Live`) is gated by a stated tolerance instead, in the program
+/// that runs it. A bar must be as tight as the evidence allows: leaving a 0.05 tolerance here would let
+/// a bound path drift by 0.05 and still print green.
+priv fn same_bits(label: str, got: [f32], want: [f32]) -> () needs { std.test.Asserts } {
+    if got.len() != want.len() {
+        std.r#test.fail_msg("${label}: the bound path wrote ${got.len()} elements against ${want.len()}")
+        return
+    }
+    for i: u64 in 0u64..got.len() {
+        if std.f32.to_bits(got[i]) != std.f32.to_bits(want[i]) {
+            std.r#test.fail_msg("${label}: element ${i} disagrees: got ${got[i]} want ${want[i]}")
+            return
+        }
+    }
+}
+
+priv fn store_x(mut ws: tensor.Workspace, xs: tensor.SlotId, values: Vec<f32>) -> () needs { std.test.Asserts } {
+    match tensor.store(mut ws, xs, values.view_linear()) {
+        .Ok { written: _ } => {},
+        .WrongExtent { name, expected, got } => {
+            std.r#test.fail_msg("could not load x into ${name}: expected ${expected}, got ${got}")
+        },
+        .Retired { index } => { std.r#test.fail_msg("x slot ${index} is not live") },
+    }
+}
+
+test "the bound math path and this package's own walk agree within the stated class on packed rows" {
+    provide { std.sys.SystemFs, blas.Ref } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let .Some(v) = view_of("bound", m, ATTN_Q) else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(6u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(yw) = grant("y_walk", mut ws, "y_walk", N_EMBD) else { assert false }
+        let .Some(yb) = grant("y_bound", mut ws, "y_bound", N_EMBD) else { assert false }
+        store_x(mut ws, xs, ramp(N_EMBD))
+        match matvec_fused(mut ws, m, v, xs, yw)? {
+            .Ok { rows, written } => { assert rows == N_EMBD && written == N_EMBD },
+            .Refused { why, key } => { std.r#test.fail_msg("walk refused: ${std.text.show(why)} (${key})") },
+        }
+        match matvec_bound(mut ws, m, v, xs, yb)? {
+            .Ok { rows, written } => { assert rows == N_EMBD && written == N_EMBD },
+            .Refused { why, key } => { std.r#test.fail_msg("bound refused: ${std.text.show(why)} (${key})") },
+        }
+        same_bits("bound-vs-walk", read_row("yb", ws, yb).view_linear(), read_row("yw", ws, yw).view_linear())
+    }
+}
+
+test "the bound path and the seam's row path agree within the same class - different bytes, same model" {
+    // The two shipping paths share one summation, so their agreement cannot see a wrong number in it.
+    // The bound path does not call that dot at all, so this comparison is about the weights the two byte
+    // paths deliver, which is the claim the milestone gate is actually owed.
+    provide { std.sys.SystemFs, blas.Ref } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let .Some(v) = view_of("bound-ref", m, ATTN_Q) else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(6u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(yr) = grant("y_ref", mut ws, "y_ref", N_EMBD) else { assert false }
+        let .Some(yb) = grant("y_bound", mut ws, "y_bound", N_EMBD) else { assert false }
+        store_x(mut ws, xs, ramp(N_EMBD))
+        match matvec_reference(mut ws, m, v, xs, yr)? {
+            .Ok { rows: _, written: _ } => {},
+            .Refused { why, key } => { std.r#test.fail_msg("seam path refused: ${std.text.show(why)} (${key})") },
+        }
+        match matvec_bound(mut ws, m, v, xs, yb)? {
+            .Ok { rows: _, written: _ } => {},
+            .Refused { why, key } => { std.r#test.fail_msg("bound refused: ${std.text.show(why)} (${key})") },
+        }
+        same_bits("bound-vs-seam", read_row("yb", ws, yb).view_linear(), read_row("yr", ws, yr).view_linear())
+    }
+}
+
+test "the bound path asks the shape question once - a wrong x is refused with the same figures" {
+    provide { std.sys.SystemFs, blas.Ref } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let .Some(v) = view_of("bound-shape", m, ATTN_Q) else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(6u64 * N_EMBD)
+        let .Some(xs) = grant("x short", mut ws, "x_short", N_EMBD - 8u64) else { assert false }
+        let .Some(yb) = grant("y_bound", mut ws, "y_bound", N_EMBD) else { assert false }
+        match matvec_bound(mut ws, m, v, xs, yb)? {
+            .Ok { rows: _, written: _ } => {
+                std.r#test.fail_msg("the bound path padded a short x instead of refusing it")
+            },
+            .Refused { why, key } => {
+                match why {
+                    .XExtent { got, want } => {
+                        assert got == N_EMBD - 8u64
+                        assert want == N_EMBD
+                        assert key == ATTN_Q
+                    },
+                    _ => { std.r#test.fail_msg("wrong refusal: ${std.text.show(why)}") },
+                }
+            },
+        }
+    }
+}
+
+test "the bound path is not reading x as zeros - a perturbed input moves the output" {
+    provide { std.sys.SystemFs, blas.Ref } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let .Some(v) = view_of("bound-live", m, ATTN_Q) else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(6u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(y1) = grant("y1", mut ws, "y1", N_EMBD) else { assert false }
+        let .Some(y2) = grant("y2", mut ws, "y2", N_EMBD) else { assert false }
+        store_x(mut ws, xs, ramp(N_EMBD))
+        match matvec_bound(mut ws, m, v, xs, y1)? {
+            .Ok { rows: _, written: _ } => {},
+            .Refused { why, key } => { std.r#test.fail_msg("bound refused: ${std.text.show(why)} (${key})") },
+        }
+        // No `let mut` (the pin removed it - locals are mutable until borrowed) and no second copy: the
+        // vector handed to the first store is not reused.
+        let moved: Vec<f32> = ramp(N_EMBD)
+        moved[0u64] = moved[0u64] + 100.0f32
+        store_x(mut ws, xs, moved)
+        match matvec_bound(mut ws, m, v, xs, y2)? {
+            .Ok { rows: _, written: _ } => {},
+            .Refused { why, key } => { std.r#test.fail_msg("bound refused: ${std.text.show(why)} (${key})") },
+        }
+        let a: Vec<f32> = read_row("y1", ws, y1)
+        let b: Vec<f32> = read_row("y2", ws, y2)
+        let differ: bool = false
+        for i: u64 in 0u64..a.len() {
+            if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) { differ = true }
+        }
+        if !differ {
+            std.r#test.fail_msg("the bound path answered the same row for two different inputs: the comparison is vacuous")
+        }
+    }
+}
+
+test "the bound path on a non-square tensor - rows and columns are not interchangeable" {
+    // `attn_q` is 256x256, so on that tensor a swapped `m`/`n` or a leading dimension taken from the
+    // rows is invisible: every wrong choice is still a legal square matrix. `token_embd.weight` is
+    // 64x256, which is what makes the bound path's dimension decisions falsifiable at all - and the
+    // tie means the same bytes serve as the logits rows, so a wrong `n` is a wrong vocabulary.
+    provide { std.sys.SystemFs, blas.Ref } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let .Some(v) = view_of("bound-embd", m, TOKEN_EMBD) else { assert false }
+        assert v.rows == N_VOCAB
+        assert v.row_elements == N_EMBD
+        let ws: tensor.Workspace = tensor.with_capacity(N_VOCAB + 3u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(yr) = grant("y_ref", mut ws, "y_ref", N_VOCAB) else { assert false }
+        let .Some(yb) = grant("y_bound", mut ws, "y_bound", N_VOCAB) else { assert false }
+        store_x(mut ws, xs, ramp(N_EMBD))
+        match matvec_reference(mut ws, m, v, xs, yr)? {
+            .Ok { rows, written } => { assert rows == N_VOCAB && written == N_VOCAB },
+            .Refused { why, key } => { std.r#test.fail_msg("seam path refused: ${std.text.show(why)} (${key})") },
+        }
+        match matvec_bound(mut ws, m, v, xs, yb)? {
+            .Ok { rows, written } => { assert rows == N_VOCAB && written == N_VOCAB },
+            .Refused { why, key } => { std.r#test.fail_msg("bound refused: ${std.text.show(why)} (${key})") },
+        }
+        let got: Vec<f32> = read_row("yb", ws, yb)
+        let want: Vec<f32> = read_row("yr", ws, yr)
+        // Non-vacuity: 64 different rows must not answer the same number.
+        let vary: bool = false
+        for i: u64 in 1u64..got.len() {
+            if std.f32.to_bits(got[i]) != std.f32.to_bits(got[0u64]) { vary = true }
+        }
+        if !vary {
+            std.r#test.fail_msg("every vocabulary row answered the same number: the case cannot see a row index")
+        }
+        same_bits("bound-vs-seam(token_embd)", got.view_linear(), want.view_linear())
+    }
+}
+
