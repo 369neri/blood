@@ -327,6 +327,84 @@ priv const LAYER0: str = "0"
 priv const ATTN_V: str = "blk.0.attn_v.weight"
 priv const ATTN_V_B: str = "blk.0.attn_v.bias"
 
+/// A caller's cache: one slot per layer of the card, sized from the card and from the positions this run
+/// reaches — never from a guess (R2). The names are the card's own cache tensor names, so the slot the
+/// caller holds and the tensor the card declares are the same thing named once.
+priv fn cache_slots(
+    label: str,
+    mut ws: tensor.Workspace,
+    m: seam.Model,
+    tag: str,
+    run_len: u64
+) -> Vec<tensor.SlotId> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let span: u64 = m.card.n_kv_head * run_len * m.card.head_dim
+    let out: Vec<tensor.SlotId> = Vec.new<tensor.SlotId>()
+    for l: u64 in 0u64..m.card.n_layer {
+        let name: str = "blk.${std.text.show(l)}.${tag}"
+        match grant(name, mut ws, name, span) {
+            .Some(slot) => { out.push(slot) },
+            .None => { std.r#test.fail_msg("${label}: no cache slot for ${name} (${span} f32)") },
+        }
+    }
+    return out
+}
+
+/// A short cache array: `n` slots, for the case that asks what happens when the caller's array does not
+/// match the card.
+priv fn few_slots(mut ws: tensor.Workspace, m: seam.Model, tag: str, n: u64, run_len: u64) -> Vec<tensor.SlotId> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let span: u64 = m.card.n_kv_head * run_len * m.card.head_dim
+    let out: Vec<tensor.SlotId> = Vec.new<tensor.SlotId>()
+    for l: u64 in 0u64..n {
+        let name: str = "blk.${std.text.show(l)}.${tag}"
+        match grant(name, mut ws, name, span) {
+            .Some(slot) => { out.push(slot) },
+            .None => { std.r#test.fail_msg("no spare ${tag} slot") },
+        }
+    }
+    return out
+}
+
+/// The value row this layer would hold for `id`, computed over the **seam's** rows.
+///
+/// Why this is a cross-check and not a restatement: the stream under test runs the `.Walk` path, and the
+/// two walks were measured to answer a projection bit-for-bit (`one projection answers the same bits
+/// through the seam's rows and through our own walk`). A hand-written dot in *this* file would not be
+/// bit-equal to either — summation order moves the last bit, which is exactly what the bias case learned
+/// the hard way. So the expectation comes from the other path, and what is under test is the decision the
+/// stream owns: **which position receives which id's row**, and whether the value row is stored unrotated.
+priv fn v_row_via_seam(
+    label: str,
+    m: seam.Model,
+    layer: u64,
+    id: u64
+) -> Vec<f32> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let emb: Vec<f32> = gain_row_at("${label} embedding", m, "token_embd.weight", id)?
+    let ws: tensor.Workspace = tensor.with_capacity(8u64 * N_EMBD)
+    let .Some(xs) = grant("${label} x", mut ws, "vprobe.x", N_EMBD) else { return Vec.new<f32>() }
+    write_row("${label} x", mut ws, xs, emb.view_linear())
+    let .Some(w) = view_of("${label} w", m, "blk.${std.text.show(layer)}.attn_v.weight") else { return Vec.new<f32>() }
+    let .Some(b) = view_of("${label} b", m, "blk.${std.text.show(layer)}.attn_v.bias") else { return Vec.new<f32>() }
+    let .Some(out) = grant("${label} out", mut ws, "vprobe.out", m.card.n_kv_head * m.card.head_dim) else { return Vec.new<f32>() }
+    match projection(mut ws, m, w, b, xs, out, .Seam)? {
+        .Ok { rows: _, written: _ } => {},
+        .Refused { why, key } => {
+            std.r#test.fail_msg("${label}: the seam's value projection refused ${key}: ${std.text.show(why)}")
+        },
+    }
+    return read_row("${label}", ws, out)
+}
+
+/// One group's row at one position, out of a cache slot read whole. Layout: group g occupies
+/// `g*seen*dim .. (g+1)*seen*dim`, and within it position p starts at `(g*seen + p)*dim`.
+priv fn cache_at(cache: [f32], group: u64, seen: u64, dim: u64, pos: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(dim)
+    let base: u64 = (group * seen + pos) * dim
+    for i: u64 in 0u64..dim {
+        out.push(cache[base + i])
+    }
+    return out
+}
+
 priv fn cache_len(seen: u64) -> u64 {
     return N_KV * seen * HEAD_DIM
 }
@@ -864,14 +942,18 @@ test "the same prompt answers the same ids through the seam's rows and through o
         let .Some(two) = grant("two", mut b, "two", N_EMBD) else { assert false }
         write_row("seed a", mut a, one, ramp(N_EMBD).view_linear())
         write_row("seed b", mut b, two, ramp(N_EMBD).view_linear())
-        let left: Vec<u64> = match generate(mut a, m, [7u64, 3u64], 3u64, .Seam)? {
+        let lk: Vec<tensor.SlotId> = cache_slots("seam k", mut a, m, "attn_keys", 5u64)?
+        let lv: Vec<tensor.SlotId> = cache_slots("seam v", mut a, m, "attn_values", 5u64)?
+        let left: Vec<u64> = match generate(mut a, m, [7u64, 3u64], 3u64, .Seam, lk.view_linear(), lv.view_linear())? {
             .Ok { ids } => ids,
             .Refused { why, key } => {
                 std.r#test.fail_msg("the seam stream refused ${key}: ${std.text.show(why)}")
                 Vec.new<u64>()
             },
         }
-        let right: Vec<u64> = match generate(mut b, m, [7u64, 3u64], 3u64, .Walk)? {
+        let rk: Vec<tensor.SlotId> = cache_slots("walk k", mut b, m, "attn_keys", 5u64)?
+        let rv: Vec<tensor.SlotId> = cache_slots("walk v", mut b, m, "attn_values", 5u64)?
+        let right: Vec<u64> = match generate(mut b, m, [7u64, 3u64], 3u64, .Walk, rk.view_linear(), rv.view_linear())? {
             .Ok { ids } => ids,
             .Refused { why, key } => {
                 std.r#test.fail_msg("the walk stream refused ${key}: ${std.text.show(why)}")
@@ -900,14 +982,18 @@ test "a fresh workspace answers the same ids, so nothing leaks between streams" 
         let .Some(two) = grant("two", mut b, "two", N_EMBD) else { assert false }
         write_row("seed a", mut a, one, ramp(N_EMBD).view_linear())
         write_row("seed b", mut b, two, ramp(N_EMBD).view_linear())
-        let first: Vec<u64> = match generate(mut a, m, [1u64, 1u64, 1u64], 2u64, .Seam)? {
+        let fk: Vec<tensor.SlotId> = cache_slots("first k", mut a, m, "attn_keys", 4u64)?
+        let fv: Vec<tensor.SlotId> = cache_slots("first v", mut a, m, "attn_values", 4u64)?
+        let first: Vec<u64> = match generate(mut a, m, [1u64, 1u64, 1u64], 2u64, .Seam, fk.view_linear(), fv.view_linear())? {
             .Ok { ids } => ids,
             .Refused { why, key } => {
                 std.r#test.fail_msg("first stream refused ${key}: ${std.text.show(why)}")
                 Vec.new<u64>()
             },
         }
-        let again: Vec<u64> = match generate(mut b, m, [1u64, 1u64, 1u64], 2u64, .Seam)? {
+        let gk: Vec<tensor.SlotId> = cache_slots("again k", mut b, m, "attn_keys", 4u64)?
+        let gv: Vec<tensor.SlotId> = cache_slots("again v", mut b, m, "attn_values", 4u64)?
+        let again: Vec<u64> = match generate(mut b, m, [1u64, 1u64, 1u64], 2u64, .Seam, gk.view_linear(), gv.view_linear())? {
             .Ok { ids } => ids,
             .Refused { why, key } => {
                 std.r#test.fail_msg("second stream refused ${key}: ${std.text.show(why)}")
@@ -930,7 +1016,9 @@ test "a prompt id outside the card's vocab is refused with both figures" {
         let ws: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
         let .Some(one) = grant("one", mut ws, "one", N_EMBD) else { assert false }
         write_row("seed", mut ws, one, ramp(N_EMBD).view_linear())
-        match generate(mut ws, m, [7u64, 64u64], 1u64, .Seam)? {
+        let vk: Vec<tensor.SlotId> = cache_slots("vocab k", mut ws, m, "attn_keys", 2u64)?
+        let vv: Vec<tensor.SlotId> = cache_slots("vocab v", mut ws, m, "attn_values", 2u64)?
+        match generate(mut ws, m, [7u64, 64u64], 1u64, .Seam, vk.view_linear(), vv.view_linear())? {
             .Ok { ids } => {
                 std.r#test.fail_msg("id 64 answered in a vocab of ${m.card.vocab}: ${ids.len()} ids")
             },
@@ -953,7 +1041,9 @@ test "the logits the stream reads are one number per vocab entry" {
         let ws: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
         let .Some(one) = grant("one", mut ws, "one", N_EMBD) else { assert false }
         write_row("seed", mut ws, one, ramp(N_EMBD).view_linear())
-        let ids: Vec<u64> = match generate(mut ws, m, [42u64], 4u64, .Seam)? {
+        let ck: Vec<tensor.SlotId> = cache_slots("logits k", mut ws, m, "attn_keys", 4u64)?
+        let cv: Vec<tensor.SlotId> = cache_slots("logits v", mut ws, m, "attn_values", 4u64)?
+        let ids: Vec<u64> = match generate(mut ws, m, [42u64], 4u64, .Seam, ck.view_linear(), cv.view_linear())? {
             .Ok { ids } => ids,
             .Refused { why, key } => {
                 std.r#test.fail_msg("the stream refused ${key}: ${std.text.show(why)}")
@@ -982,7 +1072,9 @@ test "the id the stream feeds back is the id it emitted" {
         let .Some(two) = grant("two", mut b, "two", N_EMBD) else { assert false }
         write_row("seed a", mut a, one, ramp(N_EMBD).view_linear())
         write_row("seed b", mut b, two, ramp(N_EMBD).view_linear())
-        let two_steps: Vec<u64> = match generate(mut a, m, [9u64, 2u64], 2u64, .Seam)? {
+        let tk: Vec<tensor.SlotId> = cache_slots("two k", mut a, m, "attn_keys", 3u64)?
+        let tv2: Vec<tensor.SlotId> = cache_slots("two v", mut a, m, "attn_values", 3u64)?
+        let two_steps: Vec<u64> = match generate(mut a, m, [9u64, 2u64], 2u64, .Seam, tk.view_linear(), tv2.view_linear())? {
             .Ok { ids } => ids,
             .Refused { why, key } => {
                 std.r#test.fail_msg("two-step stream refused ${key}: ${std.text.show(why)}")
@@ -990,7 +1082,9 @@ test "the id the stream feeds back is the id it emitted" {
             },
         }
         assert two_steps.len() == 2u64
-        let explicit: Vec<u64> = match generate(mut b, m, [9u64, 2u64, two_steps[0u64]], 1u64, .Seam)? {
+        let ek: Vec<tensor.SlotId> = cache_slots("explicit k", mut b, m, "attn_keys", 3u64)?
+        let ev: Vec<tensor.SlotId> = cache_slots("explicit v", mut b, m, "attn_values", 3u64)?
+        let explicit: Vec<u64> = match generate(mut b, m, [9u64, 2u64, two_steps[0u64]], 1u64, .Seam, ek.view_linear(), ev.view_linear())? {
             .Ok { ids } => ids,
             .Refused { why, key } => {
                 std.r#test.fail_msg("explicit-prompt stream refused ${key}: ${std.text.show(why)}")
@@ -1021,7 +1115,9 @@ test "the emitted id is the winner of the logits this case builds by hand" {
         let ws: tensor.Workspace = tensor.with_capacity(500u64 * N_EMBD)
         let .Some(one) = grant("one", mut ws, "one", N_EMBD) else { assert false }
         write_row("seed", mut ws, one, ramp(N_EMBD).view_linear())
-        let got: Vec<u64> = match generate(mut ws, m, [11u64], 1u64, .Seam)? {
+        let hk: Vec<tensor.SlotId> = cache_slots("hand k", mut ws, m, "attn_keys", 1u64)?
+        let hv: Vec<tensor.SlotId> = cache_slots("hand v", mut ws, m, "attn_values", 1u64)?
+        let got: Vec<u64> = match generate(mut ws, m, [11u64], 1u64, .Seam, hk.view_linear(), hv.view_linear())? {
             .Ok { ids } => ids,
             .Refused { why, key } => {
                 std.r#test.fail_msg("the stream refused ${key}: ${std.text.show(why)}")
@@ -1085,12 +1181,126 @@ test "a stream with no prompt is refused rather than started from an invented ro
     provide { std.sys.SystemFs } {
         let .Some(m) = tiny_model()? else { assert false }
         let ws: tensor.Workspace = tensor.with_capacity(200u64 * N_EMBD)
-        match generate(mut ws, m, [], 2u64, .Seam)? {
+        match generate(mut ws, m, [], 2u64, .Seam, [], [])? {
             .Ok { ids } => { std.r#test.fail_msg("an empty prompt answered ${ids.len()} ids") },
             .Refused { why, key } => {
                 match why {
                     .NoInput => { assert key == "prompt" },
                     _ => { std.r#test.fail_msg("wrong refusal: ${std.text.show(why)}") },
+                }
+            },
+        }
+    }
+}
+
+/// 5a-iii-c: the cache belongs to the caller, so a step's writes are readable. This is the gate that the
+/// previous step could not write: while `generate` owned the slots, mutating the stream to feed a constant
+/// row forward left every case green (2 distinct first answers across 64 prompts — the emitted id is a
+/// fixed point on this fixture, so no id-level comparison can see the substitution). Reading the caller's
+/// value rows says directly which id a position was built from.
+///
+/// The value row is used rather than the key row deliberately: a value row is stored **unrotated**, so this
+/// case states its expectation without re-stating the rope formula a third time (the implementation owns
+/// it in `rotate_heads`, and `model_tests.blood` already carries the oracle table for it).
+test "the value row a position holds belongs to the id that position was fed" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        assert m.card.n_kv_head == 1u64
+        let seen: u64 = 2u64
+        let ws: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
+        let .Some(one) = grant("seed", mut ws, "seed", N_EMBD) else { assert false }
+        write_row("seed", mut ws, one, ramp(N_EMBD).view_linear())
+        let kc: Vec<tensor.SlotId> = cache_slots("k", mut ws, m, "attn_keys", seen)?
+        let vc: Vec<tensor.SlotId> = cache_slots("v", mut ws, m, "attn_values", seen)?
+        // The stream runs the .Walk path; the expectation below runs the seam's.
+        let ids: Vec<u64> = match generate(mut ws, m, [9u64], 2u64, .Walk, kc.view_linear(), vc.view_linear())? {
+            .Ok { ids } => ids,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("the stream refused ${key}: ${std.text.show(why)}")
+                Vec.new<u64>()
+            },
+        }
+        assert ids.len() == 2u64
+        let emitted: u64 = ids[0u64]
+
+        let want0: Vec<f32> = v_row_via_seam("prompt id 9", m, 0u64, 9u64)?
+        let want1: Vec<f32> = v_row_via_seam("emitted id", m, 0u64, emitted)?
+        if want0.len() != m.card.head_dim || want1.len() != m.card.head_dim {
+            std.r#test.fail_msg("a value row is not one number per key head dim")
+        }
+        // Non-vacuity, measured rather than assumed: if the two positions expect the same row, this case
+        // cannot see a substitution at all and has to say so.
+        let differ: bool = false
+        for i: u64 in 0u64..want0.len() {
+            if std.f32.to_bits(want0[i]) != std.f32.to_bits(want1[i]) { differ = true }
+        }
+        if !differ {
+            std.r#test.fail_msg("id 9 and the emitted id ${emitted} give the same value row - this case proves nothing")
+        }
+
+        let slot0: Vec<f32> = read_row("layer 0 v", ws, vc[0u64])
+        if slot0.len() != m.card.n_kv_head * seen * m.card.head_dim {
+            std.r#test.fail_msg("layer 0's cache holds ${slot0.len()}, not one row per position per key group")
+        }
+        same_bits("position 0 (the prompt's id)", cache_at(slot0.view_linear(), 0u64, seen, m.card.head_dim, 0u64), want0.view_linear())
+        same_bits("position 1 (the id the stream fed back)", cache_at(slot0.view_linear(), 0u64, seen, m.card.head_dim, 1u64), want1.view_linear())
+
+        // Each block writes its own memory: if one slot served both layers, block 1 would attend over
+        // block 0's values, and the two layers' rows for the same position would match. They must not.
+        let slot1: Vec<f32> = read_row("layer 1 v", ws, vc[1u64])
+        let l0: Vec<f32> = cache_at(slot0.view_linear(), 0u64, seen, m.card.head_dim, 1u64)
+        let l1: Vec<f32> = cache_at(slot1.view_linear(), 0u64, seen, m.card.head_dim, 1u64)
+        let layers_differ: bool = false
+        for i: u64 in 0u64..l0.len() {
+            if std.f32.to_bits(l0[i]) != std.f32.to_bits(l1[i]) { layers_differ = true }
+        }
+        if !layers_differ {
+            std.r#test.fail_msg("layer 0 and layer 1 hold identical value rows - one cache is serving both blocks")
+        }
+    }
+}
+
+/// A cache array that is not one slot per layer of the card is refused with both figures. The forgiving
+/// answer — run the layers that have a slot, or let one slot serve two blocks — gives a shallower model, or
+/// a model whose blocks share attention memory. Both are models that are not in this file.
+test "a cache array that is not one slot per layer is refused with both figures" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        assert m.card.n_layer == 2u64
+        let ws: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
+        let .Some(one) = grant("seed", mut ws, "seed", N_EMBD) else { assert false }
+        write_row("seed", mut ws, one, ramp(N_EMBD).view_linear())
+        let good_v: Vec<tensor.SlotId> = cache_slots("v", mut ws, m, "attn_values", 2u64)?
+
+        let short_k: Vec<tensor.SlotId> = few_slots(mut ws, m, "attn_keys", 1u64, 2u64)?
+        match generate(mut ws, m, [9u64], 2u64, .Seam, short_k.view_linear(), good_v.view_linear())? {
+            .Ok { ids } => { std.r#test.fail_msg("a short key cache answered ${ids.len()} ids") },
+            .Refused { why, key } => {
+                match why {
+                    .CacheLayers { which: w, got: g, want: want } => {
+                        assert w == "k"
+                        assert g == 1u64
+                        assert want == m.card.n_layer
+                        assert key == "attn_keys"
+                    },
+                    _ => { std.r#test.fail_msg("short key cache: wrong refusal ${std.text.show(why)} (${key})") },
+                }
+            },
+        }
+
+        let good_k: Vec<tensor.SlotId> = cache_slots("k", mut ws, m, "attn_keys", 2u64)?
+        let short_v: Vec<tensor.SlotId> = few_slots(mut ws, m, "attn_values", 1u64, 2u64)?
+        match generate(mut ws, m, [9u64], 2u64, .Seam, good_k.view_linear(), short_v.view_linear())? {
+            .Ok { ids } => { std.r#test.fail_msg("a short value cache answered ${ids.len()} ids") },
+            .Refused { why, key } => {
+                match why {
+                    .CacheLayers { which: w, got: g, want: want } => {
+                        assert w == "v"
+                        assert g == 1u64
+                        assert want == m.card.n_layer
+                        assert key == "attn_values"
+                    },
+                    _ => { std.r#test.fail_msg("short value cache: wrong refusal ${std.text.show(why)} (${key})") },
                 }
             },
         }

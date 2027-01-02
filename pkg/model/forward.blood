@@ -789,6 +789,11 @@ pub enum GenRefusal {
     /// The logits row is not one number per vocab entry -- greedy would then rank a row that is not the
     /// model's vocabulary.
     LogitsExtent { got: u64, want: u64 },
+    /// The caller's cache array does not carry one slot per layer of the card. The forgiving answer is to
+    /// run the layers that have a slot — a shallower model built from the same weights, with the deeper
+    /// layers' memory dropped — or to reuse one slot across two blocks, which folds one block's attention
+    /// into another's. Which side is short is reported, because the caller allocated it.
+    CacheLayers { which: str, got: u64, want: u64 },
     /// A block refused, with the block's own reason and figures.
     Block { why: BlockRefusal },
     /// The formula layer refused.
@@ -810,13 +815,33 @@ pub enum GenOutcome {
 }
 
 /// One run of the artifact: the prompt through every block, then `steps` greedy continuations, each fed
-/// back as the next input. Caches are allocated once, for every position the run will reach.
+/// back as the next input.
+///
+/// **The cache slots belong to the caller, and that is a decision with two reasons, both load-bearing.**
+/// First, the cache is the run's *memory*, not its scratch: if `generate` allocated it, no caller could
+/// keep it past the call, and that handle is what M5's KV pool has to exist on. Second, and the reason it
+/// arrived now rather than at M5: a step's writes are only gateable if somebody can read them. While this
+/// function owned the slots, the decision about **which row a step feeds forward** was untestable on this
+/// fixture — mutating it to feed a constant row back left all 37 cases green, because the emitted id came
+/// out the same from every prompt (measured: 2 distinct first answers across 64 single-token prompts). With
+/// the slots handed in, a test reads what position 1 wrote and says whose value row it is.
+///
+/// Scratch stays the call's own (`gen.x`, `gen.normed`, `gen.logits`). The line is *state the run keeps*
+/// against *values a round needs*. The cache's size is still derived from the card — `n_kv_head`,
+/// `head_dim`, and the positions this run reaches — never guessed: the card owns the model's shape (R2).
+///
+/// The extent of a cache slot is **not** checked here. That question belongs to `attention_round`, which
+/// reads the rows it wrote and refuses with the slot's name and both figures; writing the same check twice
+/// is how a refusal ends up half gated. What is checked here is the one question only this function can
+/// ask: does the caller's array have one slot per layer of the card.
 pub fn generate(
     mut ws: tensor.Workspace,
     m: seam.Model,
     prompt: [u64],
     steps: u64,
-    path: RowPath
+    path: RowPath,
+    kcaches: [tensor.SlotId],
+    vcaches: [tensor.SlotId]
 ) -> GenOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
     let vocab: u64 = m.card.vocab
     let hidden: u64 = m.card.n_embd
@@ -835,24 +860,7 @@ pub fn generate(
     // forward), plus one per step.
     let run_len: u64 = prompt.len() + steps - 1u64
     if steps == 0u64 { run_len = prompt.len() }
-    let span: u64 = m.card.n_kv_head * run_len * m.card.head_dim
 
-    let kslots: Vec<tensor.SlotId> = Vec.new<tensor.SlotId>()
-    let vslots: Vec<tensor.SlotId> = Vec.new<tensor.SlotId>()
-    for l: u64 in 0u64..m.card.n_layer {
-        match grant_slot(mut ws, "gen.kcache", span) {
-            .Got { slot } => { kslots.push(slot) },
-            .Out { name, wanted, remaining } => {
-                return .Refused { why: .NoRoom { name: name.clone(), wanted: wanted, remaining: remaining }, key: name }
-            },
-        }
-        match grant_slot(mut ws, "gen.vcache", span) {
-            .Got { slot } => { vslots.push(slot) },
-            .Out { name, wanted, remaining } => {
-                return .Refused { why: .NoRoom { name: name.clone(), wanted: wanted, remaining: remaining }, key: name }
-            },
-        }
-    }
     let xs: tensor.SlotId = match grant_slot(mut ws, "gen.x", hidden) {
         .Got { slot } => slot,
         .Out { name, wanted, remaining } => {
@@ -902,9 +910,9 @@ pub fn generate(
             },
         }
 
-        // (2) every block of the card, in order, each reading and writing its own cache rows.
+        // (2) every block of the card, in order, each reading and writing the caller's cache rows.
         for l: u64 in 0u64..m.card.n_layer {
-            match block_forward(mut ws, m, std.text.show(l), pos, run_len, xs, kslots[l], vslots[l], path)? {
+            match block_forward(mut ws, m, std.text.show(l), pos, run_len, xs, kcaches[l], vcaches[l], path)? {
                 .Ok { rows: _, values } => {
                     match tensor.store(mut ws, xs, values.view_linear()) {
                         .Ok { written: _ } => {},
