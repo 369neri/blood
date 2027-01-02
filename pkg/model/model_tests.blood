@@ -403,8 +403,12 @@ test "the residual add adds element for element and asks both rows for the same 
 /// give `1 * silu(2) = 1.761594156` and `-2 * silu(3) = -5.715457554` -- far outside any tolerance, which
 /// is the point: agreement between two paths can never see a swap both paths make together.
 test "the gated product puts silu on the gate and asks both rows for the same length" {
-    close_row("gated [1,-2] x [2,3]", gated([1.0f32, -2.0f32], [2.0f32, 3.0f32]).view_linear(),
-              [1.462117162, -0.715217532])
+    match gated([1.0f32, -2.0f32], [2.0f32, 3.0f32]) {
+        .Ok { values } => {
+            close_row("gated [1,-2] x [2,3]", values.view_linear(), [1.462117162, -0.715217532])
+        },
+        .Refused { why } => { std.r#test.fail_msg("the gated product refused: ${std.text.show(why)}") },
+    }
     match gated([1.0f32, 2.0f32], [1.0f32]) {
         .Ok { values } => { std.r#test.fail_msg("a short up row answered anyway with ${values.len()} numbers") },
         .Refused { why } => {
