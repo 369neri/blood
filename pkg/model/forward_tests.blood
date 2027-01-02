@@ -1,0 +1,310 @@
+/// Step 5a-i, pinned: one projection through the artifact, `y = W·x + b`, offered by both owners of the
+/// row question.
+///
+/// Two kinds of case, and they are not interchangeable. **Agreement** (bit-for-bit, no tolerance) between
+/// the seam's row path and this project's packed walk is a claim about which bytes were read — it says
+/// nothing about an error both paths share, which is why the shared summation and the block formulas are
+/// stamped elsewhere (`pkg/ops`, `pkg/model/model_tests.blood`). **Differential** is what pins the bias:
+/// the projection's output minus the bare matvec's output must equal the tensor's own bias row, element
+/// for element. Skip the add and that difference is zero; misalign it and it is shifted; take the bias
+/// from another tensor and it is a different vector.
+///
+/// The fixture is the tracked `pkg/decode/fixtures/m3-tiny.gguf` — the same whole synthetic `qwen2` the
+/// card and the seam are proven against, `blk.0.attn_q.weight` declared `[256, 256]` `q4_K` and
+/// `blk.0.attn_q.bias` `[256]` `f32`. Nothing here asks the seam what it thinks and then agrees with it.
+namespace model
+
+priv const M3_TINY: str = "pkg/decode/fixtures/m3-tiny.gguf"
+priv const ATTN_Q: str = "blk.0.attn_q.weight"
+priv const ATTN_Q_B: str = "blk.0.attn_q.bias"
+priv const ATTN_K_B: str = "blk.0.attn_k.bias"
+priv const N_EMBD: u64 = 256u64
+
+priv fn tiny_model() -> Option<seam.Model> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    match seam.open_model(M3_TINY)? {
+        .Ok { model } => .Some(model),
+        .Refused { why, key } => {
+            std.r#test.fail_msg("${M3_TINY}: the seam refused it: ${std.text.show(why)} (${key})")
+            .None
+        },
+        .CardRefused { why, key } => {
+            std.r#test.fail_msg("${M3_TINY}: the card refused it: ${std.text.show(why)} (${key})")
+            .None
+        },
+    }
+}
+
+priv fn view_of(label: str, m: seam.Model, name: str) -> Option<seam.View> needs { std.test.Asserts } {
+    match tensor_view(m, name) {
+        .Some(view) => .Some(view),
+        .None => {
+            std.r#test.fail_msg("${label}: no view for ${name}")
+            .None
+        },
+    }
+}
+
+priv fn grant(label: str, mut ws: tensor.Workspace, name: str, len: u64) -> Option<tensor.SlotId> needs { std.test.Asserts } {
+    match tensor.alloc(mut ws, name, [len, 1u64, 1u64, 1u64], 2u64) {
+        .Ok { slot } => .Some(slot),
+        .BadDims { name: got, why, .. } => {
+            std.r#test.fail_msg("${label}: bad shape for ${got}: ${std.text.show(why)}")
+            .None
+        },
+        .NoRoom { name: got, wanted, remaining } => {
+            std.r#test.fail_msg("${label}: no room for ${got}: wanted ${wanted}, only ${remaining} left")
+            .None
+        },
+    }
+}
+
+priv fn write_row(label: str, mut ws: tensor.Workspace, id: tensor.SlotId, values: [f32]) -> () needs { std.test.Asserts } {
+    match tensor.store(mut ws, id, values) {
+        .Ok { written } => { assert written == values.len() },
+        .Retired { index } => { std.r#test.fail_msg("${label}: slot ${index} is not live") },
+        .WrongExtent { name, expected, got } => {
+            std.r#test.fail_msg("${label}: ${name} holds ${expected}, wrote ${got}")
+        },
+    }
+}
+
+priv fn read_row(label: str, ws: tensor.Workspace, id: tensor.SlotId) -> Vec<f32> needs { std.test.Asserts } {
+    match tensor.row_of(ws, id) {
+        .Ok { values } => values,
+        .Retired { index } => {
+            std.r#test.fail_msg("${label}: slot ${index} is not live, so there is no row to read")
+            Vec.new<f32>()
+        },
+    }
+}
+
+/// Bit-for-bit, never a tolerance: the two paths must produce the same f32, not a close one.
+priv fn same_bits(label: str, a: [f32], b: [f32]) -> () needs { std.test.Asserts } {
+    if a.len() != b.len() {
+        std.r#test.fail_msg("${label}: ${a.len()} elements against ${b.len()}")
+        return
+    }
+    for i: u64 in 0u64..a.len() {
+        if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) {
+            std.r#test.fail_msg("${label}: element ${i} disagrees: ${a[i]} against ${b[i]}")
+        }
+    }
+}
+
+/// A non-uniform input: a flat vector would let a walk that repeated one row, or dropped the row index,
+/// still print a plausible curve.
+priv fn ramp(elements: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new<f32>()
+    while out.len() < elements {
+        out.push(0.25f32)
+        if out.len() < elements {
+            out.push(4.0f32)
+        }
+    }
+    return out
+}
+
+test "one projection answers the same bits through the seam's rows and through our own walk" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let .Some(w) = view_of("q weight", m, ATTN_Q) else { assert false }
+        let .Some(b) = view_of("q bias", m, ATTN_Q_B) else { assert false }
+        assert w.elem_type == quant.GGML_TYPE_Q4_K
+        assert w.row_elements == N_EMBD
+        assert w.rows == N_EMBD
+        assert b.elem_type == quant.GGML_TYPE_F32
+
+        let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(y1) = grant("y_rows", mut ws, "y_rows", N_EMBD) else { assert false }
+        let .Some(y2) = grant("y_walk", mut ws, "y_walk", N_EMBD) else { assert false }
+        write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
+
+        match projection(mut ws, m, w, b, xs, y1, .Seam)? {
+            .Ok { rows, written } => { assert rows == N_EMBD && written == N_EMBD },
+            .Refused { why, key } => {
+                std.r#test.fail_msg("the seam path refused ${key}: ${std.text.show(why)}")
+            },
+        }
+        match projection(mut ws, m, w, b, xs, y2, .Walk)? {
+            .Ok { rows, written } => { assert rows == N_EMBD && written == N_EMBD },
+            .Refused { why, key } => {
+                std.r#test.fail_msg("the walk path refused ${key}: ${std.text.show(why)}")
+            },
+        }
+
+        let r1: Vec<f32> = read_row("rows output", ws, y1)
+        let r2: Vec<f32> = read_row("walk output", ws, y2)
+        same_bits("projection agreement", r1.view_linear(), r2.view_linear())
+        // Not all zeros, and not one repeated number: the two most plausible wrong answers a row walk
+        // produces are a blank row and the same row twice.
+        assert std.f32.to_bits(r1[0u64]) != std.f32.to_bits(r1[1u64])
+        assert std.f32.to_bits(r1[7u64]) != std.f32.to_bits(0.0f32)
+    }
+}
+
+/// The bias differential. Both calls read the same rows through the same walk, so their difference is
+/// exactly the add — which is the decision under test. The expected difference is not recomputed from
+/// the projection either: it is the bias row, fetched through the seam as row 0 of its own view.
+test "the projection's difference from the bare matvec is exactly that tensor's bias row" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let .Some(w) = view_of("q weight", m, ATTN_Q) else { assert false }
+        let .Some(b) = view_of("q bias", m, ATTN_Q_B) else { assert false }
+
+        let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(raw) = grant("y_raw", mut ws, "y_raw", N_EMBD) else { assert false }
+        let .Some(add) = grant("y_add", mut ws, "y_add", N_EMBD) else { assert false }
+        write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
+
+        match ops.matvec_fused(mut ws, m, w, xs, raw)? {
+            .Ok { rows, written } => { assert rows == N_EMBD && written == N_EMBD },
+            _ => { std.r#test.fail_msg("the bare matvec refused") },
+        }
+        match projection(mut ws, m, w, b, xs, add, .Walk)? {
+            .Ok { rows: _, written: _ } => {},
+            .Refused { why, key } => {
+                std.r#test.fail_msg("the projection refused ${key}: ${std.text.show(why)}")
+            },
+        }
+
+        let bias: Vec<f32> = match seam.row_weights(m, b, 0u64)? {
+            .Ok { weights } => weights,
+            .Refused { why } => {
+                std.r#test.fail_msg("the seam refused the bias row: ${std.text.show(why)}")
+                Vec.new<f32>()
+            },
+            .NoRow { why } => {
+                std.r#test.fail_msg("the bias row would not decode: ${std.text.show(why)}")
+                Vec.new<f32>()
+            },
+        }
+        assert bias.len() == N_EMBD
+        // A fixture whose biases were all zeros would make this case vacuous, so the row's non-triviality
+        // is asserted rather than assumed.
+        let nz: u64 = 0u64
+        for i: u64 in 0u64..bias.len() {
+            if std.f32.to_bits(bias[i]) != std.f32.to_bits(0.0f32) {
+                nz = nz + 1u64
+            }
+        }
+        assert nz > 64u64
+
+        let a: Vec<f32> = read_row("bare", ws, raw)
+        let c: Vec<f32> = read_row("with bias", ws, add)
+        // The expectation is the add itself, bit for bit — not the difference `c - a`. Measured, not
+        // theorised: this case first asserted `c[i] - a[i] == bias[i]` and went red at element 0 with
+        // 0.076171875 against 0.076096445. That is not a wrong bias — the sum was rounded when it was
+        // stored, so subtracting the addend back off cannot recover it. A tolerance would have hidden
+        // that measurement, and a loose one would also hide a bias added at the wrong index. Comparing
+        // the add keeps the case strict while leaving the mutation space where it belongs: skip the add,
+        // shift it, or take it from another tensor, and this disagrees by the bias's own magnitude.
+        for i: u64 in 0u64..c.len() {
+            let want: f32 = a[i] + bias[i]
+            if std.f32.to_bits(c[i]) != std.f32.to_bits(want) {
+                std.r#test.fail_msg("bias at ${i}: wrote ${c[i]}, bare ${a[i]} plus this tensor's bias ${bias[i]} is ${want}")
+            }
+        }
+    }
+}
+
+/// A tensor this artifact does not carry is refused **by name**. The forgiving answer — an empty vector,
+/// or zeros — is what turns a typo in a tensor name into a layer that quietly stops existing.
+test "a tensor the card does not promise is refused by name, not answered as zeros" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(2u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(ys) = grant("y", mut ws, "y", N_EMBD) else { assert false }
+        match projection_named(mut ws, m, "blk.9.attn_q.weight", ATTN_Q_B, xs, ys, .Seam)? {
+            .Ok { rows, written } => {
+                std.r#test.fail_msg("a weight tensor that does not exist produced ${written} numbers over ${rows} rows")
+            },
+            .Refused { why, key } => {
+                match why {
+                    .AbsentView { why: _ } => {
+                        if key != "blk.9.attn_q.weight" {
+                            std.r#test.fail_msg("the refusal names ${key}, not the tensor that was asked for")
+                        }
+                    },
+                    _ => { std.r#test.fail_msg("expected AbsentView, got ${std.text.show(why)}") },
+                }
+            },
+        }
+        // And the bias half of the same question: a weight with no bias tensor is the same class of lie.
+        match projection_named(mut ws, m, ATTN_Q, "blk.0.attn_q.norm_weight", xs, ys, .Walk)? {
+            .Ok { rows, written } => {
+                std.r#test.fail_msg("a bias tensor that does not exist produced ${written} numbers")
+            },
+            .Refused { why, key } => {
+                match why {
+                    .AbsentView { why: _ } => {
+                        if key != "blk.0.attn_q.norm_weight" {
+                            std.r#test.fail_msg("the refusal names ${key}, not the bias that was asked for")
+                        }
+                    },
+                    _ => { std.r#test.fail_msg("expected AbsentView, got ${std.text.show(why)}") },
+                }
+            },
+        }
+    }
+}
+
+test "a bias row that is not one number per output row is refused with both figures" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let .Some(w) = view_of("q weight", m, ATTN_Q) else { assert false }
+        // attn_k.bias belongs to a kv tensor: 128 numbers, where this weight has 256 rows. Padding it
+        // would quietly build a model with half its attention biases absent.
+        let .Some(kb) = view_of("k bias", m, ATTN_K_B) else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(ys) = grant("y", mut ws, "y", N_EMBD) else { assert false }
+        write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
+        match projection(mut ws, m, w, kb, xs, ys, .Walk)? {
+            .Ok { rows, written } => {
+                std.r#test.fail_msg("a 128-number bias padded a 256-row projection (${rows} rows, ${written} written)")
+            },
+            .Refused { why, key } => {
+                match why {
+                    .BiasExtent { name, got, want } => {
+                        if got != 128u64 || want != 256u64 {
+                            std.r#test.fail_msg("${name}: the refusal says got ${got}, want ${want}")
+                        }
+                    },
+                    _ => { std.r#test.fail_msg("expected BiasExtent, got ${std.text.show(why)}") },
+                }
+            },
+        }
+    }
+}
+
+test "an output slot the tensor does not fit into is refused before the bias is trusted" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let .Some(w) = view_of("q weight", m, ATTN_Q) else { assert false }
+        let .Some(b) = view_of("q bias", m, ATTN_Q_B) else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(4u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        // 4 elements for a tensor of 256 rows: the op answers first, with its own reason and its own
+        // figures, and the projection passes them through instead of papering over them.
+        let .Some(ys) = grant("y short", mut ws, "y_short", 4u64) else { assert false }
+        write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
+        match projection(mut ws, m, w, b, xs, ys, .Walk)? {
+            .Ok { rows, written } => {
+                std.r#test.fail_msg("a 4-element slot took ${written} numbers from a 256-row tensor")
+            },
+            .Refused { why, key } => {
+                match why {
+                    .OpFault { why: _ } => {
+                        if key != ATTN_Q {
+                            std.r#test.fail_msg("the refusal names ${key}, not the tensor that refused")
+                        }
+                    },
+                    _ => { std.r#test.fail_msg("expected OpFault carrying the op's reason, got ${std.text.show(why)}") },
+                }
+            },
+        }
+    }
+}

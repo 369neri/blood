@@ -1,0 +1,170 @@
+/// The forward, in the shape the plan's action (5) describes. This file is step **5a-i**: one projection
+/// through the artifact — `y = W·x + b` — offered over both owners of the row question, and written into
+/// the workspace's slots.
+///
+/// Why a projection is its own step rather than a line inside `generate`: it is where three owners meet —
+/// `pkg/seam` (which bytes answer for row *r*), `pkg/ops` (the two walks over those bytes) and
+/// `pkg/tensor` (the slot the result lands in). Every one of them can be crossed without producing an
+/// error: a bias added at the wrong index still gives 256 finite numbers, a missing bias gives numbers
+/// that look like a slightly different model, and a row taken from the wrong tensor gives numbers of the
+/// right length. So each is refused by name, and the two walks must agree bit for bit.
+///
+/// The bias decision is gated by a **differential**, not an agreement: the projection's output and the
+/// bare matvec's output must differ by that tensor's own bias row. Skip the add and the difference is
+/// zero, misalign it and it is shifted, take the bias from another tensor and it is a different vector.
+///
+/// One structural rule runs through this file, because the guard sweep depends on it: **each decision is
+/// written once.** The row question is a parameter (`RowPath`), not two near-copies of a body — the first
+/// draft of this file had two wrappers that each repeated the absent-view refusal, and the sweep table
+/// could only have broken one of them. A refusal that exists twice is a refusal half gated.
+///
+/// What 5a-i deliberately does not have: no head splitting, no cache, no layers, no logits, no token.
+/// Those are 5a-ii and 5a-iii, and their refusals are not written here — a refusal whose path does not
+/// exist cannot be gated, and this trail does not write decorative guards.
+namespace model
+
+/// Which owner of the row question a projection runs over. `Seam` asks the seam for one row at a time;
+/// `Walk` reads the project's own packed walk. Both call the same `pkg/quant` decoder, which is why
+/// agreeing here is a claim about the byte ranges, not about decoding.
+pub enum RowPath { Seam, Walk }
+
+/// Why a projection produced nothing. Every arm names the tensor or the figures the caller can act on.
+@derive(Eq, Show)
+pub enum FwdRefusal {
+    /// No view for that tensor name: the card does not promise it, or the table does not carry it.
+    /// Reported by the seam's own reason, not renamed, so "typo" and "this model does not have it" stay
+    /// distinguishable at the caller.
+    AbsentView { why: seam.SeamRefusal },
+    /// `pkg/ops` refused the matvec, for its own reason (extent, a retired handle, a row window). Its
+    /// reason arrives unchanged: flattening it into this package's vocabulary would throw away which of
+    /// the two walks answered, and with what figures.
+    OpFault { why: ops.OpRefusal },
+    /// The bias row is not one number per output row. Padding a shorter bias with zeros is the forgiving
+    /// answer, and it is a model with some of its biases quietly absent.
+    BiasExtent { name: str, got: u64, want: u64 },
+    /// The seam refused the bias row itself (no such view, or not the kind of thing a row can come from).
+    BiasRow { why: seam.SeamRefusal },
+    /// The bias row's own bytes would not decode into `dims[0]` numbers.
+    BiasDecode { why: quant.RowRefusal },
+    /// The workspace refused to read or write the slot: never allocated, or retired with the round it
+    /// came from.
+    DeadSlot { index: u64 },
+    /// The values handed back to the slot were not the slot's own length. Reached only if this file's own
+    /// read-then-write round trip broke; recorded rather than hidden, and named as ungated in the sweep
+    /// table rather than claimed as a gate.
+    SlotExtent { name: str, expected: u64, got: u64 },
+}
+
+pub enum ProjOutcome {
+    Ok { rows: u64, written: u64 },
+    Refused { why: FwdRefusal, key: str },
+}
+
+/// The view for a tensor, or none. Exposed because a forward that walks several tensors should resolve
+/// names once rather than per multiply.
+pub fn tensor_view(m: seam.Model, name: str) -> Option<seam.View> {
+    match seam.view_for(m, name) {
+        .Ok { view } => .Some(view),
+        .Refused { why: _, key: _ } => .None,
+    }
+}
+
+/// `y = W·x + b` over tensors the card names. The names are resolved here so that a tensor the card does
+/// not promise is refused **by name**: a caller that resolved the view itself would have to keep the name
+/// alive beside a `None`, and the tempting answer to a `None` is an empty vector.
+pub fn projection_named(
+    mut ws: tensor.Workspace,
+    m: seam.Model,
+    weight: str,
+    bias: str,
+    x: tensor.SlotId,
+    y: tensor.SlotId,
+    path: RowPath
+) -> ProjOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(w) = tensor_view(m, weight) else {
+        return .Refused { why: .AbsentView { why: .Absent }, key: weight.clone() }
+    }
+    let .Some(b) = tensor_view(m, bias) else {
+        return .Refused { why: .AbsentView { why: .Absent }, key: bias.clone() }
+    }
+    return projection(mut ws, m, w, b, x, y, path)?
+}
+
+/// `y = W·x + b` over views the caller already holds.
+pub fn projection(
+    mut ws: tensor.Workspace,
+    m: seam.Model,
+    w: seam.View,
+    b: seam.View,
+    x: tensor.SlotId,
+    y: tensor.SlotId,
+    path: RowPath
+) -> ProjOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    match row_stage(mut ws, m, w, x, y, path)? {
+        .Fault { why, key } => return .Refused { why: .OpFault { why: why }, key: key },
+        .Ran { rows } => return add_bias(mut ws, m, b, y, rows)?,
+    }
+}
+
+/// The matvec stage, once for both paths: whatever `pkg/ops` answers, this is the only place its refusal
+/// becomes this package's refusal.
+priv enum MatvecStage {
+    Ran { rows: u64 },
+    Fault { why: ops.OpRefusal, key: str },
+}
+
+priv fn row_stage(
+    mut ws: tensor.Workspace,
+    m: seam.Model,
+    w: seam.View,
+    x: tensor.SlotId,
+    y: tensor.SlotId,
+    path: RowPath
+) -> MatvecStage needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: ops.MatvecOutcome = match path {
+        .Seam => ops.matvec_reference(mut ws, m, w, x, y)?,
+        .Walk => ops.matvec_fused(mut ws, m, w, x, y)?,
+    }
+    return match out {
+        .Ok { rows, written: _ } => .Ran { rows: rows },
+        .Refused { why, key } => .Fault { why: why, key: key },
+    }
+}
+
+/// Add the bias row to what the matvec wrote, in place, and answer with the number of rows the tensor
+/// has, not with the length of whatever list was handy.
+///
+/// The bias is row 0 of its own view: a 1-D tensor is one row of `dims[0]` elements under `pkg/seam`'s
+/// column-major rule, which is how `attn_q.bias` becomes a vector rather than a matrix of singleton rows.
+priv fn add_bias(
+    mut ws: tensor.Workspace,
+    m: seam.Model,
+    b: seam.View,
+    y: tensor.SlotId,
+    rows: u64
+) -> ProjOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key: str = b.name.clone()
+    let bias: Vec<f32> = match seam.row_weights(m, b, 0u64)? {
+        .Ok { weights } => weights,
+        .Refused { why } => return .Refused { why: .BiasRow { why: why }, key: key },
+        .NoRow { why } => return .Refused { why: .BiasDecode { why: why }, key: key },
+    }
+    if bias.len() != rows {
+        return .Refused { why: .BiasExtent { name: key.clone(), got: bias.len(), want: rows }, key: key }
+    }
+    let out: Vec<f32> = match tensor.row_of(ws, y) {
+        .Ok { values } => values,
+        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: key },
+    }
+    for i: u64 in 0u64..out.len() {
+        out[i] = out[i] + bias[i]
+    }
+    match tensor.store(mut ws, y, out.view_linear()) {
+        .Ok { written } => return .Ok { rows: rows, written: written },
+        .Retired { index } => return .Refused { why: .DeadSlot { index: index }, key: key },
+        .WrongExtent { name, expected, got } => return .Refused {
+            why: .SlotExtent { name: name.clone(), expected: expected, got: got },
+            key: name,
+        },
+    }
+}

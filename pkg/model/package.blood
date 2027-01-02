@@ -25,12 +25,21 @@
 /// second owner of the byte question below `pkg/seam`. The one dependency is `pkg/ops`, for its dot
 /// product: attention scores must be summed in the same order as the matvec sums them, or "the paths
 /// agree" stops meaning anything.
+///
+/// From 2027-01-02 this package also holds the first step of the forward (`forward.blood`): one
+/// projection `y = W·x + b` through a real artifact, offered by both owners of the row question. That is
+/// why `seam`, `tensor` and `quant` joined the dependencies — the formulas above still touch none of
+/// them, and the split between the two files is the boundary: `model.blood` is arithmetic with no byte
+/// in it, `forward.blood` is where the bytes arrive.
 Package {
     name: "model"
     src: "."
     caps: []
-    test_caps: []
+    test_caps: [.Fs]
     deps: [
         Dep { name: "ops" },
+        Dep { name: "seam" },
+        Dep { name: "tensor" },
+        Dep { name: "quant" },
     ]
 }
