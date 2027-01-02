@@ -370,3 +370,51 @@ test "the shared dot product pairs element i with element i" {
     let neg: Vec<f32> = [-1.0f32, 2.0f32, -3.0f32]
     close("ops.dot signed", ops.dot(neg.view_linear(), b.view_linear()), -12.0)
 }
+
+/// The residual add, exactly: every pair chosen here is representable in f32, so no tolerance is owed.
+/// The refusal's figures are pinned separately because a swapped pair (what arrived against what the row
+/// is) reads as a correct message with the numbers upside down.
+test "the residual add adds element for element and asks both rows for the same length" {
+    match add_rows([1.5f32, -0.25f32, 0.0f32], [0.5f32, 0.25f32, -1.0f32]) {
+        .Ok { values } => {
+            assert values.len() == 3u64
+            assert std.f32.to_bits(values[0u64]) == std.f32.to_bits(2.0f32)
+            assert std.f32.to_bits(values[1u64]) == std.f32.to_bits(0.0f32)
+            assert std.f32.to_bits(values[2u64]) == std.f32.to_bits(-1.0f32)
+        },
+        .Refused { why } => { std.r#test.fail_msg("the add refused: ${std.text.show(why)}") },
+    }
+    match add_rows([1.0f32, 2.0f32], [1.0f32, 2.0f32, 3.0f32]) {
+        .Ok { values } => { std.r#test.fail_msg("a length mismatch answered with ${values.len()} numbers") },
+        .Refused { why } => {
+            match why {
+                .NormExtent { got: g, want: w } => {
+                    assert g == 3u64
+                    assert w == 2u64
+                },
+                _ => { std.r#test.fail_msg("wrong refusal: ${std.text.show(why)}") },
+            }
+        },
+    }
+}
+
+/// The gated product, stamped from the formula: `silu(1) * 2 = 0.731058581 * 2 = 1.462117162` and
+/// `silu(-2) * 3 = -0.238405844 * 3 = -0.715217532`. Put `silu` on the other factor and the same inputs
+/// give `1 * silu(2) = 1.761594156` and `-2 * silu(3) = -5.715457554` -- far outside any tolerance, which
+/// is the point: agreement between two paths can never see a swap both paths make together.
+test "the gated product puts silu on the gate and asks both rows for the same length" {
+    close_row("gated [1,-2] x [2,3]", gated([1.0f32, -2.0f32], [2.0f32, 3.0f32]).view_linear(),
+              [1.462117162, -0.715217532])
+    match gated([1.0f32, 2.0f32], [1.0f32]) {
+        .Ok { values } => { std.r#test.fail_msg("a short up row answered anyway with ${values.len()} numbers") },
+        .Refused { why } => {
+            match why {
+                .NormExtent { got: g, want: w } => {
+                    assert g == 1u64
+                    assert w == 2u64
+                },
+                _ => { std.r#test.fail_msg("wrong refusal: ${std.text.show(why)}") },
+            }
+        },
+    }
+}

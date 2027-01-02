@@ -218,3 +218,45 @@ pub fn attention(query: [f32], keys: [f32], values: [f32], width: u64, seen: u64
     }
     return .Ok { values: out }
 }
+
+/// The residual add: `left[i] + right[i]`, element for element, same length or nothing.
+///
+/// A residual connection is the one place a forward can go wrong and still look better. Drop the add and
+/// a small model still produces fluent tokens; the damage shows up as quality, which no in-process check
+/// reads. So the add is its own function, with its own extent refusal (`NormExtent` figures: what arrived
+/// against what the row is), and the block's cases pin it by **re-adding the pieces themselves** rather
+/// than trusting the block to report its own arithmetic.
+pub fn add_rows(left: [f32], right: [f32]) -> NormOutcome {
+    if left.len() == 0u64 {
+        return .Refused { why: .EmptyExtent }
+    }
+    if left.len() != right.len() {
+        return .Refused { why: .NormExtent { got: right.len(), want: left.len() } }
+    }
+    let out: Vec<f32> = Vec.with_capacity(left.len())
+    for i: u64 in 0u64..left.len() {
+        out.push(left[i] + right[i])
+    }
+    return .Ok { values: out }
+}
+
+/// The gated linear unit: `silu(gate) * up`, and nothing else.
+///
+/// Two decisions in two characters. `silu` goes on the **gate**, never on `up`: swapping them is a legal
+/// model with different weights, and no agreement case between two paths can see it, because both paths
+/// would swap together. The extents must match: a `up` one element longer silently drops its tail in the
+/// naive zip, and the model keeps running.
+pub fn gated(gate: [f32], up: [f32]) -> NormOutcome {
+    if gate.len() == 0u64 {
+        return .Refused { why: .EmptyExtent }
+    }
+    if gate.len() != up.len() {
+        return .Refused { why: .NormExtent { got: up.len(), want: gate.len() } }
+    }
+    let acted: Vec<f32> = silu(gate)
+    let out: Vec<f32> = Vec.with_capacity(gate.len())
+    for i: u64 in 0u64..gate.len() {
+        out.push(acted[i] * up[i])
+    }
+    return .Ok { values: out }
+}

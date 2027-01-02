@@ -311,12 +311,12 @@ test "an output slot the tensor does not fit into is refused before the bias is 
 
 
 // --------------------------------------------------------------------------------
-// Step 5a-ii: one round's attention over the workspace's cache.
+// Step 5a-ii: one decode round's attention, over the workspace's cache.
+// Step 5a-iii-a: one whole block on top of that round.
 //
-// The gates here are differentials and refusals, not agreement: an attention output is a vector of
-// finite numbers whether or not the model read the future, rotated the wrong tensor, or looked at the
-// wrong key group. So each case changes one decision in the wire and requires a specific answer or a
-// specific pair of figures to stop being true.
+// The gates here are differentials and refusals, never agreement between the wire and itself: an
+// attention or block output is a vector of finite numbers whether or not the model read the future,
+// rotated the wrong tensor, looked at the wrong key group, or dropped a residual connection.
 // --------------------------------------------------------------------------------
 
 priv const HEAD_DIM: u64 = 64u64
@@ -331,19 +331,18 @@ priv fn cache_len(seen: u64) -> u64 {
     return N_KV * seen * HEAD_DIM
 }
 
-priv fn run_step(
+priv fn run_round(
     label: str,
     mut ws: tensor.Workspace,
     m: seam.Model,
     layer: str,
     pos: u64,
     seen: u64,
-    head: u64,
     x: tensor.SlotId,
     kcache: tensor.SlotId,
     vcache: tensor.SlotId
 ) -> Vec<f32> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
-    match attention_step(mut ws, m, layer, pos, seen, head, x, kcache, vcache, .Seam)? {
+    match attention_round(mut ws, m, layer, pos, seen, x, kcache, vcache, .Seam)? {
         .Ok { values } => values,
         .Refused { why, key } => {
             std.r#test.fail_msg("${label}: the round refused ${key}: ${std.text.show(why)}")
@@ -352,7 +351,20 @@ priv fn run_step(
     }
 }
 
-/// Overwrite one row of a cache slot with a constant, leaving every other element alone.
+/// One head's slab out of a round's answer, in card order.
+priv fn head_slab(label: str, values: [f32], head: u64) -> Vec<f32> needs { std.test.Asserts } {
+    if values.len() < (head + 1u64) * HEAD_DIM {
+        std.r#test.fail_msg("${label}: ${values.len()} numbers cannot hold head ${head} of ${HEAD_DIM}")
+        return Vec.new<f32>()
+    }
+    let out: Vec<f32> = Vec.new<f32>()
+    for i: u64 in 0u64..HEAD_DIM {
+        out.push(values[head * HEAD_DIM + i])
+    }
+    return out
+}
+
+/// Overwrite one cache row with a constant, leaving every other element alone.
 priv fn paint_row(
     label: str,
     mut ws: tensor.Workspace,
@@ -367,6 +379,23 @@ priv fn paint_row(
     write_row(label, mut ws, slot, buf.view_linear())
 }
 
+/// A row of a 1-D weight tensor, read the way the seam reads it (not through the forward's helper, so a
+/// case cannot agree with the code under test).
+priv fn gain_row(label: str, m: seam.Model, name: str) -> Vec<f32> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let .Some(v) = view_of(label, m, name) else { return Vec.new<f32>() }
+    match seam.row_weights(m, v, 0u64)? {
+        .Ok { weights } => weights,
+        .Refused { why } => {
+            std.r#test.fail_msg("${label}: ${name} refused its row: ${std.text.show(why)}")
+            Vec.new<f32>()
+        },
+        .NoRow { why } => {
+            std.r#test.fail_msg("${label}: ${name} has no decodable row: ${std.text.show(why)}")
+            Vec.new<f32>()
+        },
+    }
+}
+
 test "a cache row that belongs to a later position is not read" {
     provide { std.sys.SystemFs } {
         let .Some(m) = tiny_model()? else { assert false }
@@ -377,21 +406,44 @@ test "a cache row that belongs to a later position is not read" {
         // Baseline: a cache with exactly the two rows this round may see.
         let .Some(k1) = grant("k1", mut ws, "k1", cache_len(2u64)) else { assert false }
         let .Some(v1) = grant("v1", mut ws, "v1", cache_len(2u64)) else { assert false }
-        run_step("fill 0", mut ws, m, LAYER0, 0u64, 2u64, 0u64, xs, k1, v1)?
-        let short: Vec<f32> = run_step("pos 1, two rows", mut ws, m, LAYER0, 1u64, 2u64, 0u64, xs, k1, v1)?
+        run_round("fill 0", mut ws, m, LAYER0, 0u64, 2u64, xs, k1, v1)?
+        let short: Vec<f32> = run_round("pos 1, two rows", mut ws, m, LAYER0, 1u64, 2u64, xs, k1, v1)?
 
-        // Same two rows, plus a third at a LATER position, painted so it would dominate any softmax
-        // that read it: a key of 1e30 against a query of ~1 gives a score that swamps the others.
+        // Same two rows plus a third at a LATER position, painted so it would dominate any softmax that
+        // read it: a key of 1e30 against a query of order 1 gives a score that swamps the others.
         let .Some(k2) = grant("k2", mut ws, "k2", cache_len(3u64)) else { assert false }
         let .Some(v2) = grant("v2", mut ws, "v2", cache_len(3u64)) else { assert false }
-        run_step("fill 0", mut ws, m, LAYER0, 0u64, 3u64, 0u64, xs, k2, v2)?
-        run_step("fill 1", mut ws, m, LAYER0, 1u64, 3u64, 0u64, xs, k2, v2)?
+        run_round("fill 0", mut ws, m, LAYER0, 0u64, 3u64, xs, k2, v2)?
+        run_round("fill 1", mut ws, m, LAYER0, 1u64, 3u64, xs, k2, v2)?
         paint_row("poison k", mut ws, k2, (0u64 * 3u64) + 2u64, 1.0e30f32)
         paint_row("poison v", mut ws, v2, (0u64 * 3u64) + 2u64, -1.0e30f32)
-        let long: Vec<f32> = run_step("pos 1, three rows", mut ws, m, LAYER0, 1u64, 3u64, 0u64, xs, k2, v2)?
+        paint_row("poison k other group", mut ws, k2, (1u64 * 3u64) + 2u64, 1.0e30f32)
+        paint_row("poison v other group", mut ws, v2, (1u64 * 3u64) + 2u64, -1.0e30f32)
+        let long: Vec<f32> = run_round("pos 1, three rows", mut ws, m, LAYER0, 1u64, 3u64, xs, k2, v2)?
 
-        assert short.len() == HEAD_DIM
+        assert short.len() == N_HEAD * HEAD_DIM
         same_bits("the answer at position 1 while a later row sits in the cache", short, long)
+    }
+}
+
+test "the round answers for every head the card declares" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        assert m.card.n_head == N_HEAD
+        let ws: tensor.Workspace = tensor.with_capacity(8u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
+        let .Some(kc) = grant("k", mut ws, "k", cache_len(2u64)) else { assert false }
+        let .Some(vc) = grant("v", mut ws, "v", cache_len(2u64)) else { assert false }
+        let out: Vec<f32> = run_round("pos 1", mut ws, m, LAYER0, 1u64, 2u64, xs, kc, vc)?
+        if out.len() != N_HEAD * HEAD_DIM {
+            std.r#test.fail_msg("the round answered ${out.len()} numbers; the card declares ${N_HEAD} heads of ${HEAD_DIM}")
+        }
+        // Two heads of one model cannot answer the same numbers, or the head index is not selecting.
+        if std.f32.to_bits(out[0u64]) == std.f32.to_bits(out[2u64 * HEAD_DIM])
+            && std.f32.to_bits(out[HEAD_DIM - 1u64]) == std.f32.to_bits(out[(3u64 * HEAD_DIM) - 1u64]) {
+            std.r#test.fail_msg("head 0's slab is identical to head 2's: the head index is not selecting bytes")
+        }
     }
 }
 
@@ -418,10 +470,10 @@ test "at the first position the answer is that row's value, unrotated" {
             want.push(vrow[i])
         }
 
-        let .Some(kc) = grant("k1", mut ws, "k1", cache_len(1u64)) else { assert false }
-        let .Some(vc) = grant("v1", mut ws, "v1", cache_len(1u64)) else { assert false }
-        let out: Vec<f32> = run_step("pos 0, one row", mut ws, m, LAYER0, 0u64, 1u64, 0u64, xs, kc, vc)?
-        same_bits("softmax over one score is 1, so the answer is the value row", out, want)
+        let .Some(kc) = grant("k", mut ws, "k", cache_len(1u64)) else { assert false }
+        let .Some(vc) = grant("v", mut ws, "v", cache_len(1u64)) else { assert false }
+        let out: Vec<f32> = run_round("pos 0, one row", mut ws, m, LAYER0, 0u64, 1u64, xs, kc, vc)?
+        same_bits("softmax over one score is 1, so the answer is the value row", head_slab("h0", out.view_linear(), 0u64), want)
     }
 }
 
@@ -436,8 +488,8 @@ test "the rotation uses the position this round writes" {
 
         // The same input at two positions: if the rotation ignored the position, or were handed a
         // constant, the two stored key rows would be the same numbers.
-        run_step("pos 0", mut ws, m, LAYER0, 0u64, 3u64, 0u64, xs, kc, vc)?
-        run_step("pos 2", mut ws, m, LAYER0, 2u64, 3u64, 0u64, xs, kc, vc)?
+        run_round("pos 0", mut ws, m, LAYER0, 0u64, 3u64, xs, kc, vc)?
+        run_round("pos 2", mut ws, m, LAYER0, 2u64, 3u64, xs, kc, vc)?
         let buf: Vec<f32> = read_row("k cache", ws, kc)
         let differ: bool = false
         for i: u64 in 0u64..HEAD_DIM {
@@ -459,7 +511,7 @@ test "a cache that does not hold the rows it was asked for is refused with both 
         write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
         let .Some(kc) = grant("short k", mut ws, "short k", cache_len(2u64)) else { assert false }
         let .Some(vc) = grant("short v", mut ws, "short v", cache_len(2u64)) else { assert false }
-        match attention_step(mut ws, m, LAYER0, 1u64, 3u64, 0u64, xs, kc, vc, .Seam)? {
+        match attention_round(mut ws, m, LAYER0, 1u64, 3u64, xs, kc, vc, .Seam)? {
             .Ok { values } => {
                 std.r#test.fail_msg("a 2-row cache answered a 3-row round: ${values.len()} numbers")
             },
@@ -487,7 +539,7 @@ test "the position the round asks for must exist in the cache" {
         write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
         let .Some(kc) = grant("k", mut ws, "k", cache_len(2u64)) else { assert false }
         let .Some(vc) = grant("v", mut ws, "v", cache_len(2u64)) else { assert false }
-        match attention_step(mut ws, m, LAYER0, 2u64, 2u64, 0u64, xs, kc, vc, .Seam)? {
+        match attention_round(mut ws, m, LAYER0, 2u64, 2u64, xs, kc, vc, .Seam)? {
             .Ok { values } => {
                 std.r#test.fail_msg("position 2 answered from a 2-row cache: ${values.len()} numbers")
             },
@@ -506,67 +558,33 @@ test "the position the round asks for must exist in the cache" {
     }
 }
 
-test "a query head the card does not have is refused with the card's count" {
-    provide { std.sys.SystemFs } {
-        let .Some(m) = tiny_model()? else { assert false }
-        let ws: tensor.Workspace = tensor.with_capacity(8u64 * N_EMBD)
-        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
-        write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
-        let .Some(kc) = grant("k", mut ws, "k", cache_len(2u64)) else { assert false }
-        let .Some(vc) = grant("v", mut ws, "v", cache_len(2u64)) else { assert false }
-        match attention_step(mut ws, m, LAYER0, 0u64, 2u64, N_HEAD, xs, kc, vc, .Seam)? {
-            .Ok { values } => {
-                std.r#test.fail_msg("head ${N_HEAD} of ${N_HEAD} answered: ${values.len()} numbers")
-            },
-            .Refused { why, key } => {
-                match why {
-                    .HeadBeyond { head: h, heads: hs } => {
-                        assert h == N_HEAD
-                        assert hs == N_HEAD
-                        assert key == ATTN_Q
-                    },
-                    _ => {
-                        std.r#test.fail_msg("wrong refusal: ${std.text.show(why)} (${key})")
-                    },
-                }
-            },
-        }
-    }
-}
-
 test "the key group a query head reads is the card's, not the head's own index" {
     provide { std.sys.SystemFs } {
         let .Some(m) = tiny_model()? else { assert false }
-        assert m.card.n_head == N_HEAD
-        assert m.card.n_kv_head == N_KV
-        assert m.card.head_dim == HEAD_DIM
         let ws: tensor.Workspace = tensor.with_capacity(40u64 * N_EMBD)
         let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
         write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
 
-        // Poison group 1's row 0 -- a group query head 0 must never read, and query head 2 must.
+        // Baseline on a clean cache.
         let .Some(k1) = grant("k1", mut ws, "k1", cache_len(2u64)) else { assert false }
         let .Some(v1) = grant("v1", mut ws, "v1", cache_len(2u64)) else { assert false }
-        run_step("clean h0 r0", mut ws, m, LAYER0, 0u64, 2u64, 0u64, xs, k1, v1)?
-        let clean_h0: Vec<f32> = run_step("clean h0 r1", mut ws, m, LAYER0, 1u64, 2u64, 0u64, xs, k1, v1)?
-        let clean_h2: Vec<f32> = run_step("clean h2 r0", mut ws, m, LAYER0, 0u64, 2u64, 2u64, xs, k1, v1)?
-        let clean_h2b: Vec<f32> = run_step("clean h2 r1", mut ws, m, LAYER0, 1u64, 2u64, 2u64, xs, k1, v1)?
+        run_round("clean r0", mut ws, m, LAYER0, 0u64, 2u64, xs, k1, v1)?
+        let clean: Vec<f32> = run_round("clean r1", mut ws, m, LAYER0, 1u64, 2u64, xs, k1, v1)?
 
+        // Same rounds, then group 1's row 0 poisoned: heads 0 and 1 must not move, heads 2 and 3 must.
         let .Some(k2) = grant("k2", mut ws, "k2", cache_len(2u64)) else { assert false }
         let .Some(v2) = grant("v2", mut ws, "v2", cache_len(2u64)) else { assert false }
-        run_step("poison h0 r0", mut ws, m, LAYER0, 0u64, 2u64, 0u64, xs, k2, v2)?
-        run_step("poison h2 r0", mut ws, m, LAYER0, 0u64, 2u64, 2u64, xs, k2, v2)?
+        run_round("poison r0", mut ws, m, LAYER0, 0u64, 2u64, xs, k2, v2)?
         paint_row("poison group 1 key", mut ws, k2, (1u64 * 2u64) + 0u64, 1.0e30f32)
         paint_row("poison group 1 value", mut ws, v2, (1u64 * 2u64) + 0u64, -1.0e30f32)
-        let moved_h0: Vec<f32> = run_step("poison h0 r1", mut ws, m, LAYER0, 1u64, 2u64, 0u64, xs, k2, v2)?
-        let moved_h2: Vec<f32> = run_step("poison h2 r1", mut ws, m, LAYER0, 1u64, 2u64, 2u64, xs, k2, v2)?
+        let moved: Vec<f32> = run_round("poison r1", mut ws, m, LAYER0, 1u64, 2u64, xs, k2, v2)?
 
-        same_bits("head 0 does not read group 1", clean_h0, moved_h0)
-        if std.f32.to_bits(clean_h2b[0u64]) == std.f32.to_bits(moved_h2[0u64])
-            && std.f32.to_bits(clean_h2b[HEAD_DIM - 1u64]) == std.f32.to_bits(moved_h2[HEAD_DIM - 1u64]) {
+        same_bits("head 0 does not read group 1", head_slab("c h0", clean.view_linear(), 0u64), head_slab("m h0", moved.view_linear(), 0u64))
+        same_bits("head 1 does not read group 1", head_slab("c h1", clean.view_linear(), 1u64), head_slab("m h1", moved.view_linear(), 1u64))
+        if std.f32.to_bits(clean[2u64 * HEAD_DIM]) == std.f32.to_bits(moved[2u64 * HEAD_DIM])
+            && std.f32.to_bits(clean[(3u64 * HEAD_DIM) - 1u64]) == std.f32.to_bits(moved[(3u64 * HEAD_DIM) - 1u64]) {
             std.r#test.fail_msg("head 2 did not notice group 1 being poisoned: the group map is not selecting bytes")
         }
-        assert clean_h2.len() == HEAD_DIM && moved_h2.len() == HEAD_DIM
     }
 }
 
@@ -578,7 +596,7 @@ test "a tensor this layer does not carry is refused by its built name" {
         write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
         let .Some(kc) = grant("k", mut ws, "k", cache_len(1u64)) else { assert false }
         let .Some(vc) = grant("v", mut ws, "v", cache_len(1u64)) else { assert false }
-        match attention_step(mut ws, m, "7", 0u64, 1u64, 0u64, xs, kc, vc, .Seam)? {
+        match attention_round(mut ws, m, "7", 0u64, 1u64, xs, kc, vc, .Seam)? {
             .Ok { values } => {
                 std.r#test.fail_msg("blk.7 answered, and this artifact has two layers: ${values.len()}")
             },
@@ -592,5 +610,187 @@ test "a tensor this layer does not carry is refused by its built name" {
                 }
             },
         }
+    }
+}
+
+// --------------------------------------------------------------------------------
+// 5a-iii-a: the whole block.
+//
+// The block case does not ask the block what it computed. It rebuilds the block's two branches out of
+// the same public parts and re-adds them itself, then requires the block's answer to match bit for bit.
+// A dropped residual, a skipped norm, a gate/up swap or a wrong output-projection tensor then shows up
+// as a number, which is the only place any of them ever show up: a small model with a missing residual
+// still prints fluent tokens, and quality is not a number an in-process check reads.
+// --------------------------------------------------------------------------------
+
+test "one block answers the same bits through the seam's rows and through our own walk" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let a: tensor.Workspace = tensor.with_capacity(48u64 * N_EMBD)
+        let b: tensor.Workspace = tensor.with_capacity(48u64 * N_EMBD)
+        let .Some(ax) = grant("a x", mut a, "x", N_EMBD) else { assert false }
+        let .Some(bx) = grant("b x", mut b, "x", N_EMBD) else { assert false }
+        write_row("a input", mut a, ax, ramp(N_EMBD).view_linear())
+        write_row("b input", mut b, bx, ramp(N_EMBD).view_linear())
+        let .Some(ak) = grant("a k", mut a, "k", cache_len(2u64)) else { assert false }
+        let .Some(av) = grant("a v", mut a, "v", cache_len(2u64)) else { assert false }
+        let .Some(bk) = grant("b k", mut b, "k", cache_len(2u64)) else { assert false }
+        let .Some(bv) = grant("b v", mut b, "v", cache_len(2u64)) else { assert false }
+
+        let left: Vec<f32> = Vec.new<f32>()
+        let right: Vec<f32> = Vec.new<f32>()
+        for pos: u64 in 0u64..2u64 {
+            match block_forward(mut a, m, LAYER0, pos, 2u64, ax, ak, av, .Seam)? {
+                .Ok { rows, values } => {
+                    assert rows == N_EMBD
+                    left = values
+                },
+                .Refused { why, key } => {
+                    std.r#test.fail_msg("seam path refused ${key}: ${std.text.show(why)}")
+                },
+            }
+            match block_forward(mut b, m, LAYER0, pos, 2u64, bx, bk, bv, .Walk)? {
+                .Ok { rows: _, values } => { right = values },
+                .Refused { why, key } => {
+                    std.r#test.fail_msg("walk path refused ${key}: ${std.text.show(why)}")
+                },
+            }
+        }
+        same_bits("block through the seam's rows against block through the packed walk", left, right)
+    }
+}
+
+test "the block's answer is its input plus both branches, re-added by this case" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(96u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(kc) = grant("k", mut ws, "k", cache_len(2u64)) else { assert false }
+        let .Some(vc) = grant("v", mut ws, "v", cache_len(2u64)) else { assert false }
+        write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
+        let xrow: Vec<f32> = read_row("x", ws, xs)
+
+        // Run the block through position 0 first so position 1 reads a cache two rounds built.
+        run_round("seed r0", mut ws, m, LAYER0, 0u64, 2u64, xs, kc, vc)?
+        let got: Vec<f32> = match block_forward(mut ws, m, LAYER0, 1u64, 2u64, xs, kc, vc, .Seam)? {
+            .Ok { values } => values,
+            .Refused { why, key } => {
+                std.r#test.fail_msg("the block refused ${key}: ${std.text.show(why)}")
+                Vec.new<f32>()
+            },
+        }
+
+        // Rebuild the same block by hand out of public parts.
+        let gains: Vec<f32> = gain_row("attn_norm", m, "blk.0.attn_norm.weight")?
+        let normed: Vec<f32> = match rmsnorm(xrow.view_linear(), gains.view_linear(), m.card.rms_eps) {
+            .Ok { values } => values,
+            .Refused { why } => { std.r#test.fail_msg("norm refused: ${std.text.show(why)}"); Vec.new<f32>() },
+        }
+        let .Some(ns) = grant("normed", mut ws, "normed", N_EMBD) else { assert false }
+        write_row("normed", mut ws, ns, normed.view_linear())
+        let attn: Vec<f32> = run_round("hand round", mut ws, m, LAYER0, 1u64, 2u64, ns, kc, vc)?
+        let .Some(asl) = grant("attn", mut ws, "attn", attn.len()) else { assert false }
+        write_row("attn", mut ws, asl, attn.view_linear())
+        let .Some(ov) = view_of("attn_output", m, "blk.0.attn_output.weight") else { assert false }
+        let .Some(osl) = grant("proj", mut ws, "proj", ov.rows) else { assert false }
+        match projection_no_bias(mut ws, m, ov, asl, osl, .Seam)? {
+            .Ok { rows: _, written: _ } => {},
+            .Refused { why, key } => { std.r#test.fail_msg("out proj refused ${key}: ${std.text.show(why)}") },
+        }
+        let proj: Vec<f32> = read_row("proj", ws, osl)
+        let h: Vec<f32> = match add_rows(xrow.view_linear(), proj.view_linear()) {
+            .Ok { values } => values,
+            .Refused { why } => { std.r#test.fail_msg("residual 1 refused: ${std.text.show(why)}"); Vec.new<f32>() },
+        }
+        let fg: Vec<f32> = gain_row("ffn_norm", m, "blk.0.ffn_norm.weight")?
+        let hn: Vec<f32> = match rmsnorm(h.view_linear(), fg.view_linear(), m.card.rms_eps) {
+            .Ok { values } => values,
+            .Refused { why } => { std.r#test.fail_msg("ffn norm refused: ${std.text.show(why)}"); Vec.new<f32>() },
+        }
+        let .Some(fsl) = grant("fnormed", mut ws, "fnormed", hn.len()) else { assert false }
+        write_row("fnormed", mut ws, fsl, hn.view_linear())
+        let .Some(gv) = view_of("ffn_gate", m, "blk.0.ffn_gate.weight") else { assert false }
+        let .Some(uv) = view_of("ffn_up", m, "blk.0.ffn_up.weight") else { assert false }
+        let .Some(dv) = view_of("ffn_down", m, "blk.0.ffn_down.weight") else { assert false }
+        let .Some(gsl) = grant("gate", mut ws, "gate", gv.rows) else { assert false }
+        let .Some(ul) = grant("up", mut ws, "up", uv.rows) else { assert false }
+        match projection_no_bias(mut ws, m, gv, fsl, gsl, .Seam)? {
+            .Ok { rows: _, written: _ } => {},
+            .Refused { why, key } => { std.r#test.fail_msg("gate refused ${key}: ${std.text.show(why)}") },
+        }
+        match projection_no_bias(mut ws, m, uv, fsl, ul, .Seam)? {
+            .Ok { rows: _, written: _ } => {},
+            .Refused { why, key } => { std.r#test.fail_msg("up refused ${key}: ${std.text.show(why)}") },
+        }
+        let grow: Vec<f32> = read_row("gate", ws, gsl)
+        let urow: Vec<f32> = read_row("up", ws, ul)
+        let acted: Vec<f32> = silu(grow.view_linear())
+        let act: Vec<f32> = Vec.new<f32>()
+        for i: u64 in 0u64..grow.len() {
+            act.push(acted[i] * urow[i])
+        }
+        let .Some(csl) = grant("act", mut ws, "act", act.len()) else { assert false }
+        write_row("act", mut ws, csl, act.view_linear())
+        let .Some(dsl) = grant("down", mut ws, "down", dv.rows) else { assert false }
+        match projection_no_bias(mut ws, m, dv, csl, dsl, .Seam)? {
+            .Ok { rows: _, written: _ } => {},
+            .Refused { why, key } => { std.r#test.fail_msg("down refused ${key}: ${std.text.show(why)}") },
+        }
+        let down: Vec<f32> = read_row("down", ws, dsl)
+        let want: Vec<f32> = match add_rows(h.view_linear(), down.view_linear()) {
+            .Ok { values } => values,
+            .Refused { why } => { std.r#test.fail_msg("residual 2 refused: ${std.text.show(why)}"); Vec.new<f32>() },
+        }
+        same_bits("the block against the same block rebuilt by hand", want, got)
+    }
+}
+
+test "a block on a layer the artifact does not carry is refused by the tensor's name" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let ws: tensor.Workspace = tensor.with_capacity(48u64 * N_EMBD)
+        let .Some(xs) = grant("x", mut ws, "x", N_EMBD) else { assert false }
+        let .Some(kc) = grant("k", mut ws, "k", cache_len(1u64)) else { assert false }
+        let .Some(vc) = grant("v", mut ws, "v", cache_len(1u64)) else { assert false }
+        write_row("input", mut ws, xs, ramp(N_EMBD).view_linear())
+        match block_forward(mut ws, m, "7", 0u64, 1u64, xs, kc, vc, .Seam)? {
+            .Ok { values } => { std.r#test.fail_msg("blk.7 ran a block: ${values.len()} numbers") },
+            .Refused { why, key } => {
+                assert key == "blk.7.attn_norm.weight"
+                match why {
+                    .AbsentWeight { name: _ } => {},
+                    _ => { std.r#test.fail_msg("wrong block refusal: ${std.text.show(why)}") },
+                }
+            },
+        }
+    }
+}
+
+test "the same block on the same state answers the same bits in a fresh workspace" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let a: tensor.Workspace = tensor.with_capacity(48u64 * N_EMBD)
+        let b: tensor.Workspace = tensor.with_capacity(48u64 * N_EMBD)
+        let .Some(ax) = grant("a x", mut a, "x", N_EMBD) else { assert false }
+        let .Some(bx) = grant("b x", mut b, "x", N_EMBD) else { assert false }
+        write_row("a input", mut a, ax, ramp(N_EMBD).view_linear())
+        write_row("b input", mut b, bx, ramp(N_EMBD).view_linear())
+        let .Some(ak) = grant("a k", mut a, "k", cache_len(2u64)) else { assert false }
+        let .Some(av) = grant("a v", mut a, "v", cache_len(2u64)) else { assert false }
+        let .Some(bk) = grant("b k", mut b, "k", cache_len(2u64)) else { assert false }
+        let .Some(bv) = grant("b v", mut b, "v", cache_len(2u64)) else { assert false }
+        let first: Vec<f32> = Vec.new<f32>()
+        let again: Vec<f32> = Vec.new<f32>()
+        for ws_pair: u64 in 0u64..1u64 {
+            match block_forward(mut a, m, LAYER0, 0u64, 2u64, ax, ak, av, .Seam)? {
+                .Ok { values } => { first = values },
+                .Refused { why, key } => { std.r#test.fail_msg("first refused ${key}: ${std.text.show(why)}") },
+            }
+            match block_forward(mut b, m, LAYER0, 0u64, 2u64, bx, bk, bv, .Seam)? {
+                .Ok { values } => { again = values },
+                .Refused { why, key } => { std.r#test.fail_msg("second refused ${key}: ${std.text.show(why)}") },
+            }
+        }
+        same_bits("two workspaces, one state", first, again)
     }
 }
