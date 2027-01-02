@@ -382,7 +382,7 @@ priv fn v_row_via_seam(
     m: seam.Model,
     layer: u64,
     id: u64
-) -> Vec<f32> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+) -> Vec<f32> needs { std.sys.Fs, std.test.Asserts, blas.Blas } fails { std.sys.IoError } {
     let emb: Vec<f32> = gain_row_at("${label} embedding", m, "token_embd.weight", id)?
     let gains: Vec<f32> = gain_row("${label} attn_norm", m, "blk.${std.text.show(layer)}.attn_norm.weight")?
     let normed: Vec<f32> = match rmsnorm(emb.view_linear(), gains.view_linear(), m.card.rms_eps) {
@@ -432,7 +432,7 @@ priv fn run_round(
     x: tensor.SlotId,
     kcache: tensor.SlotId,
     vcache: tensor.SlotId
-) -> Vec<f32> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+) -> Vec<f32> needs { std.sys.Fs, std.test.Asserts, blas.Blas } fails { std.sys.IoError } {
     match attention_round(mut ws, m, layer, pos, seen, x, kcache, vcache, .Seam)? {
         .Ok { values } => values,
         .Refused { why, key } => {
@@ -1365,8 +1365,10 @@ test "a cache array that is not one slot per layer is refused with both figures"
 test "the stream answers the same rows through the bound math as through our own walk" {
     provide { std.sys.SystemFs, blas.Ref } {
         let .Some(m) = tiny_model()? else { assert false }
-        // prompt 2 + steps 3 -> the run reaches 4 positions, so each cache holds 4 rows per group.
-        let seen: u64 = 4u64
+        // prompt 2 + steps 3 -> the run reaches 4 positions, so each cache holds 4 rows per group. The
+        // figure comes from the product's rule, so a change in that rule moves this case's stores with it
+        // instead of leaving the round to refuse a store sized by stale arithmetic.
+        let seen: u64 = run_len([7u64, 3u64], 3u64)
         let a: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
         let b: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
         let .Some(one) = grant("seed walk", mut a, "seed", N_EMBD) else { assert false }
@@ -1456,8 +1458,11 @@ test "the logits row a stream hands back is the row its last id was chosen from"
         let ws: tensor.Workspace = tensor.with_capacity(400u64 * N_EMBD)
         let .Some(one) = grant("seed", mut ws, "seed", N_EMBD) else { assert false }
         write_row("seed", mut ws, one, ramp(N_EMBD).view_linear())
-        let kc: Vec<tensor.SlotId> = cache_slots("k", mut ws, m, "attn_keys", 3u64)?
-        let vc: Vec<tensor.SlotId> = cache_slots("v", mut ws, m, "attn_values", 3u64)?
+        // The slots are sized by the product's own run-length rule, not by arithmetic written here: a store
+        // sized for a position the run never reaches is refused by the round's extent check, so the case
+        // would report a refusal it caused itself (measured at this slice).
+        let kc: Vec<tensor.SlotId> = cache_slots("k", mut ws, m, "attn_keys", run_len([5u64], 2u64))?
+        let vc: Vec<tensor.SlotId> = cache_slots("v", mut ws, m, "attn_values", run_len([5u64], 2u64))?
         let ids: Vec<u64> = Vec.new<u64>()
         let row: Vec<f32> = Vec.new<f32>()
         match generate(mut ws, m, [5u64], 2u64, .Walk, kc.view_linear(), vc.view_linear())? {
@@ -1496,10 +1501,10 @@ test "the logits row a stream hands back tracks the position it ran to" {
         let .Some(two) = grant("seed two", mut b, "seed", N_EMBD) else { assert false }
         write_row("seed one", mut a, one, ramp(N_EMBD).view_linear())
         write_row("seed two", mut b, two, ramp(N_EMBD).view_linear())
-        let k1: Vec<tensor.SlotId> = cache_slots("k one", mut a, m, "attn_keys", 3u64)?
-        let v1: Vec<tensor.SlotId> = cache_slots("v one", mut a, m, "attn_values", 3u64)?
-        let k2: Vec<tensor.SlotId> = cache_slots("k two", mut b, m, "attn_keys", 3u64)?
-        let v2: Vec<tensor.SlotId> = cache_slots("v two", mut b, m, "attn_values", 3u64)?
+        let k1: Vec<tensor.SlotId> = cache_slots("k one", mut a, m, "attn_keys", run_len([5u64], 1u64))?
+        let v1: Vec<tensor.SlotId> = cache_slots("v one", mut a, m, "attn_values", run_len([5u64], 1u64))?
+        let k2: Vec<tensor.SlotId> = cache_slots("k two", mut b, m, "attn_keys", run_len([5u64], 2u64))?
+        let v2: Vec<tensor.SlotId> = cache_slots("v two", mut b, m, "attn_values", run_len([5u64], 2u64))?
         let one: Vec<f32> = Vec.new<f32>()
         let two: Vec<f32> = Vec.new<f32>()
         match generate(mut a, m, [5u64], 1u64, .Walk, k1.view_linear(), v1.view_linear())? {

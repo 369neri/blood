@@ -247,6 +247,20 @@ priv enum Grant {
     Out { name: str, wanted: u64, remaining: u64 },
 }
 
+/// How many positions a run reaches, which is also how many cache rows each group ends up holding:
+/// the prompt's positions minus the last one (that position emits rather than feeding forward), plus one
+/// per step. This is a function rather than a line inside `generate` because a caller has to size its
+/// cache stores by the same rule: a case that re-derives it in its own arithmetic will disagree by one
+/// position, and the round's extent check will refuse a store that was meant to be large enough — measured
+/// at this slice, where two new cases hand-sized their slots for 3 positions into a run that reached 2.
+/// `steps == 0` is the one arm where the subtraction would underflow: a run that emits nothing still
+/// leaves the prompt's rows behind.
+pub fn run_len(prompt: [u64], steps: u64) -> u64 {
+    let n: u64 = prompt.len() + steps - 1u64
+    if steps == 0u64 { return prompt.len() }
+    return n
+}
+
 /// One vector slot of `n` elements. A zero-length request is refused upstream by the workspace (a zero
 /// dimension has no extent), which is where the shape refusal belongs.
 priv fn grant_slot(mut ws: tensor.Workspace, name: str, n: u64) -> Grant {
@@ -891,10 +905,7 @@ pub fn generate(
         }
     }
 
-    // Positions the run reaches: the prompt, minus the last prompt position (it emits rather than feeds
-    // forward), plus one per step.
-    let run_len: u64 = prompt.len() + steps - 1u64
-    if steps == 0u64 { run_len = prompt.len() }
+    let run_len: u64 = run_len(prompt, steps)
 
     let xs: tensor.SlotId = match grant_slot(mut ws, "gen.x", hidden) {
         .Got { slot } => slot,
