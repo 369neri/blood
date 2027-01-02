@@ -189,6 +189,20 @@ test "softmax subtracts the maximum so a wide score row cannot overflow into non
             std.r#test.fail_msg("softmax [1000,1000] produced a non-number at ${i}")
         }
     }
+    // And the mirror case below zero: **every** score far negative. Softmax is shift-invariant, so a
+    // maximum seeded at a constant instead of taken from the row is invisible to any row that contains a
+    // positive score — the scan still raises the seed to the true maximum. It is only observable when the
+    // whole row sits below the seed: there, the unshifted exponentials underflow, the sum is zero, and
+    // the row divides into `0/0`. Real attention scores are logit products and reach this shape.
+    //   exp(-1000-(-1000)) = 1 is wrong for this row — the maximum is -999 — so the answer is
+    //   [e^-1, 1]/(e^-1 + 1) = [0.268941421, 0.731058579].
+    let cold: Vec<f32> = softmax([-1000.0f32, -999.0f32])
+    close_row("softmax [-1000,-999]", cold.view_linear(), [0.268941421, 0.731058579])
+    for i: u64 in 0u64..cold.len() {
+        if !std.f32.is_finite(cold[i]) {
+            std.r#test.fail_msg("softmax [-1000,-999] produced a non-number at ${i}")
+        }
+    }
     // A wide spread stays a distribution: the smaller score goes to zero, and nothing becomes a NaN.
     let wide: Vec<f32> = softmax([-1000.0f32, 0.0f32])
     close_row("softmax [-1000,0]", wide.view_linear(), [0.000000000, 1.000000000])
