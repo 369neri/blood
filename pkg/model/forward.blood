@@ -920,7 +920,10 @@ pub fn generate(
 
         // (3) a token, once the prompt is exhausted. The tied projection: the same tensor the embedding
         // came from, read as `vocab` rows.
-        if pos + 1u64 >= prompt.len() && ids.len() < steps {
+        // The position loop bounds the count: run_len is prompt.len() + steps - 1, and a token is
+        // emitted from the last prompt position onward, which is exactly `steps` emissions. A second
+        // guard here (ids.len() < steps) can never bind, and a guard that cannot bind is not a gate.
+        if pos + 1u64 >= prompt.len() {
             match weight_row(m, oname.clone())? {
                 .Got { values } => {
                     let xrow: Vec<f32> = match tensor.row_of(ws, xs) {
