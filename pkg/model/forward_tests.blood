@@ -794,3 +794,48 @@ test "the same block on the same state answers the same bits in a fresh workspac
         same_bits("two workspaces, one state", first, again)
     }
 }
+
+/// The block normalizes before the round reads it, and the proof cannot be the block's final vector: a
+/// measured fact at this pin is that feeding the round the **raw** row instead of the normalized one left
+/// every block case in this file green (`picked=29 executed=29 passed=29`), because with one repeated
+/// input row the softmax weights land where they land and the difference hides in the residual. So this
+/// case looks at what the block *writes into the cache*: that row is the projected, rotated key of the
+/// row the block chose to normalize, and it is the only place the choice is visible without trusting the
+/// block's own arithmetic.
+test "the block normalizes the row it feeds the round, in the cache it writes" {
+    provide { std.sys.SystemFs } {
+        let .Some(m) = tiny_model()? else { assert false }
+        let a: tensor.Workspace = tensor.with_capacity(96u64 * N_EMBD)
+        let b: tensor.Workspace = tensor.with_capacity(96u64 * N_EMBD)
+        let .Some(ax) = grant("a x", mut a, "x", N_EMBD) else { assert false }
+        let .Some(bx) = grant("b x", mut b, "x", N_EMBD) else { assert false }
+        write_row("a input", mut a, ax, ramp(N_EMBD).view_linear())
+        write_row("b input", mut b, bx, ramp(N_EMBD).view_linear())
+        let .Some(ak) = grant("a k", mut a, "k", cache_len(1u64)) else { assert false }
+        let .Some(av) = grant("a v", mut a, "v", cache_len(1u64)) else { assert false }
+        let .Some(bk) = grant("b k", mut b, "k", cache_len(1u64)) else { assert false }
+        let .Some(bv) = grant("b v", mut b, "v", cache_len(1u64)) else { assert false }
+
+        // (a) the block's own round, writing row 0 of a one-row cache.
+        match block_forward(mut a, m, LAYER0, 0u64, 1u64, ax, ak, av, .Seam)? {
+            .Ok { rows: _, values: _ } => {},
+            .Refused { why, key } => { std.r#test.fail_msg("the block refused ${key}: ${std.text.show(why)}") },
+        }
+        // (b) a round handed the raw row, same input, same position, same cache shape.
+        run_round("raw round", mut b, m, LAYER0, 0u64, 1u64, bx, bk, bv)?
+
+        let blockrow: Vec<f32> = read_row("block cache", a, ak)
+        let rawrow: Vec<f32> = read_row("raw cache", b, bk)
+        let differ: bool = false
+        for i: u64 in 0u64..HEAD_DIM {
+            if std.f32.to_bits(blockrow[i]) != std.f32.to_bits(rawrow[i]) {
+                differ = true
+            }
+        }
+        if !differ {
+            std.r#test.fail_msg(
+                "the block wrote the same key row as a round fed the unnormalized row: the norm is not load-bearing here"
+            )
+        }
+    }
+}

@@ -409,6 +409,20 @@ test "the gated product puts silu on the gate and asks both rows for the same le
         },
         .Refused { why } => { std.r#test.fail_msg("the gated product refused: ${std.text.show(why)}") },
     }
+    // Both directions: a `>` gate instead of `!=` still refuses the case above, so the short row has to
+    // be the FIRST factor too, or the length decision is unfalsifiable in one direction.
+    match gated([1.0f32], [1.0f32, 2.0f32]) {
+        .Ok { values } => { std.r#test.fail_msg("a short gate answered with ${values.len()} numbers") },
+        .Refused { why } => {
+            match why {
+                .NormExtent { got: g, want: w } => {
+                    assert g == 2u64
+                    assert w == 1u64
+                },
+                _ => { std.r#test.fail_msg("wrong refusal: ${std.text.show(why)}") },
+            }
+        },
+    }
     match gated([1.0f32, 2.0f32], [1.0f32]) {
         .Ok { values } => { std.r#test.fail_msg("a short up row answered anyway with ${values.len()} numbers") },
         .Refused { why } => {
